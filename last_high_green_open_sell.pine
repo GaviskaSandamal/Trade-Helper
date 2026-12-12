@@ -1,0 +1,561 @@
+//@version=5
+strategy(
+     title              = "Last High/Low Candle Open Break Pro Strategy (0.01 Lot / $6)",
+     shorttitle         = "HL Open Pro B/S",
+     overlay            = true,
+     initial_capital    = 6,
+     default_qty_type   = strategy.fixed,
+     default_qty_value  = 0.01,
+     commission_type    = strategy.commission.percent,
+     commission_value   = 0.04,
+     margin_long        = 0,
+     margin_short       = 0,
+     pyramiding         = 0,
+     calc_on_every_tick = false,
+     max_lines_count    = 500,
+     max_labels_count   = 500
+ )
+
+// ============================================================================
+// 1. INPUTS — SWING HIGH / LOW & CANDLE OPEN STRUCTURE
+// ============================================================================
+grpSwing = "1. Swing High / Low Settings"
+enableSell  = input.bool(true, "Enable SELL Orders (After High)",     group=grpSwing)
+enableBuy   = input.bool(true, "Enable BUY Orders (Low After High)",  group=grpSwing)
+swingLeft   = input.int(4,     "Swing High/Low Left Bars",  minval=1, maxval=50, group=grpSwing, tooltip="4/2 filters micro-noise better than 3/2 for higher win rate.")
+swingRight  = input.int(2,     "Swing High/Low Right Bars", minval=1, maxval=20, group=grpSwing)
+
+grpCandle = "2. High Green / Low Red Candles Settings"
+candleMode          = input.string("Consecutive Run at High/Low", "Candle Selection Mode", options=["Consecutive Run at High/Low", "All Matching Candles Near High/Low"], group=grpCandle)
+maxGapFromSwing     = input.int(2,     "Max Opposite Bars from High/Low",           minval=0, maxval=10,  group=grpCandle)
+lookbackBars        = input.int(10,    "Lookback Bars Near High/Low (All Mode)",    minval=1, maxval=100, group=grpCandle)
+includeDoji         = input.bool(false, "Include Doji (Close == Open)",             group=grpCandle)
+requireLowAfterHigh = input.bool(true,  "BUY: Require Low to Form After Last High", group=grpCandle)
+useMaxWait          = input.bool(true,  "Expire Setup After Max Bars",              group=grpCandle)
+maxWaitBars         = input.int(40,     "   Max Bars to Wait for Break",            minval=5, maxval=500, group=grpCandle)
+
+// ============================================================================
+// 2. INPUTS — HIGH WIN-RATE & PROFIT FACTOR CONFIRMATIONS
+// ============================================================================
+grpConf = "3. High Win-Rate Confirmations"
+useHtfTrend   = input.bool(true,  "1. Higher-Timeframe Trend Filter",       group=grpConf, tooltip="HTF EMA trend ekata anuwa witharak trade ganne (counter-trend fakeouts nawaththanawa).")
+htfTf         = input.timeframe("15", "   Higher Timeframe",                group=grpConf)
+htfEmaLen     = input.int(50,     "   HTF EMA Length",                      minval=10, group=grpConf)
+
+useRibbonConf = input.bool(true,  "2. EMA Ribbon + Slope Alignment",        group=grpConf, tooltip="SELL: Price < Fast EMA < Slow EMA & Slow EMA falling | BUY: Opposite.")
+emaFastLen    = input.int(21,     "   Fast EMA Length",                     minval=5,  group=grpConf)
+emaSlowLen    = input.int(50,     "   Slow EMA Length",                     minval=10, group=grpConf)
+
+useAdxConf    = input.bool(true,  "3. ADX + DI Direction Filter",           group=grpConf, tooltip="Avoids choppy markets and ensures DI- > DI+ (SELL) or DI+ > DI- (BUY).")
+adxLen        = input.int(14,     "   ADX Length",                          minval=5,  group=grpConf)
+adxMin        = input.float(20.0, "   Minimum ADX",                         minval=10.0, step=1.0, group=grpConf)
+
+useBodyConf   = input.bool(true,  "4. Strong Breakout Candle Body",         group=grpConf, tooltip="Breakout candle must close strongly in trade direction.")
+minBodyRatio  = input.float(0.45, "   Min Candle Body Ratio (0-1)",         minval=0.1, maxval=0.9, step=0.05, group=grpConf)
+
+useVolConf    = input.bool(true,  "5. Volume Surge Confirmation",           group=grpConf)
+volMult       = input.float(1.15, "   Volume SMA Multiplier",               minval=0.5, step=0.05, group=grpConf)
+
+useRsiConf    = input.bool(true,  "6. RSI Momentum Zone",                   group=grpConf, tooltip="SELL: RSI 30-50 falling | BUY: RSI 50-70 rising (avoids chasing overbought/oversold).")
+rsiLen        = input.int(14,     "   RSI Length",                          minval=2,  group=grpConf)
+
+useVwapConf   = input.bool(true,  "7. VWAP Alignment (SELL < VWAP < BUY)",  group=grpConf)
+
+useAtrFilter  = input.bool(true,  "8. ATR Quality Filter (Avoid Exhaustion/Noise)", group=grpConf, tooltip="Skips tiny noisy swings and huge climactic exhaustion candles.")
+atrLen        = input.int(14,     "   ATR Length",                          minval=5,  group=grpConf)
+minSlAtr      = input.float(0.5,  "   Min SL Distance (ATR)",               minval=0.1, step=0.1, group=grpConf)
+maxCandleAtr  = input.float(2.8,  "   Max Breakout Candle Size (ATR)",      minval=1.0, step=0.1, group=grpConf)
+cooldownBars  = input.int(3,      "Cooldown Bars After Trade Close",        minval=0,  maxval=50, group=grpConf)
+
+// ============================================================================
+// 3. INPUTS — ORDER RISK, SMART TRAILING SL & OPTIONAL TP
+// ============================================================================
+grpRisk = "4. Order, Smart Trailing SL & Risk ($6 / 0.01 Lot)"
+accBalance  = input.float(6.0,   "Account Balance (USD)",             minval=1.0,   step=0.5,   group=grpRisk)
+lotSize     = input.float(0.01,  "Fixed Order Lot Size (BTC)",        minval=0.001, step=0.001, group=grpRisk)
+maxLossUsd  = input.float(6.0,   "Max Loss per Trade (USD)",          minval=0.5,   step=0.5,   group=grpRisk)
+maxLossMode = input.string("Skip Trade", "If Swing SL > Max Loss",    options=["Skip Trade", "Cap SL at Max Loss"], group=grpRisk, tooltip="Skip Trade = Avoids oversized volatile setups with poor R:R (higher win rate).")
+slAtrBuf    = input.float(0.20,  "SL Breathing Buffer (ATR)",         minval=0.0,   step=0.05,  group=grpRisk, tooltip="High/Low ekata tikak ehain SL thiyana nisa wick sweep walin early stop-out wena eka adu wenawa.")
+useTrailSl  = input.bool(true,   "Auto Update SL on New Setup",       group=grpRisk, tooltip="Aluth setup ekak awama SL eka auto aluth high/low ekata update wenawa.")
+trailMode   = input.string("New Setup Break", "   SL Update Trigger", options=["New Setup Break", "Every New Swing High/Low"], group=grpRisk)
+useAutoBe   = input.bool(true,   "Auto Lock Profit (BE+)",            group=grpRisk, tooltip="Trade eka trigger R ekata giyama SL eka profit ekak lock karala move wenawa (win rate wedi wenawa).")
+beTriggerR  = input.float(1.3,   "   Profit-Lock Trigger (R)",        minval=0.5,   step=0.1,   group=grpRisk)
+beLockR     = input.float(0.25,  "   Locked Profit Offset (R)",       minval=0.0,   step=0.05,  group=grpRisk)
+useFixedTp  = input.bool(false,  "Also Use Fixed R:R TP (Optional)",  group=grpRisk, tooltip="OFF = Trade rides the trend & closes by updated SL only. ON = Also closes at Fixed R:R TP.")
+rrRatio     = input.float(2.5,   "   Fixed TP Ratio (R:R)",           minval=0.5,   step=0.25,  group=grpRisk)
+leverage    = input.int(1000,    "Leverage (x)",                      minval=1,     maxval=1000, group=grpRisk)
+feePct      = input.float(0.08,  "Est. Round-Trip Fee (%)",           minval=0.0,   step=0.01,  group=grpRisk)
+
+grpVis = "5. Visual Settings"
+showSwingLbl  = input.bool(true, "Show HIGH / LOW Labels",          group=grpVis)
+showOriginLbl = input.bool(true, "Show G-OPEN / R-OPEN Markers",    group=grpVis)
+showBreakLine = input.bool(true, "Show Break Level Lines",          group=grpVis)
+showSwingLine = input.bool(true, "Show High / Low Reference Lines", group=grpVis)
+showPanel     = input.bool(true, "Show On-Chart Status Panel",      group=grpVis)
+
+// ============================================================================
+// 4. HELPER FUNCTIONS
+// ============================================================================
+max_bars_back(open,  300)
+max_bars_back(close, 300)
+
+isGreen(int off) =>
+    includeDoji ? (close[off] >= open[off]) : (close[off] > open[off])
+
+isRed(int off) =>
+    includeDoji ? (close[off] <= open[off]) : (close[off] < open[off])
+
+// ============================================================================
+// 5. SELL SETUP: LAST HIGH -> LOWEST GREEN OPEN NEAR THAT HIGH
+// ============================================================================
+ph = ta.pivothigh(high, swingLeft, swingRight)
+
+var bool  sellArmed     = false
+var float lastHighPrice = na
+var int   lastHighBar   = na
+var float lowestGreenOp = na
+var int   sellOriginBar = na
+var int   greenCount    = 0
+var int   sellArmedAt   = na
+var line  sellBreakLine = na
+var line  sellHighLine  = na
+
+if not na(ph)
+    highBar = bar_index - swingRight
+    lastHighPrice := ph
+    lastHighBar   := highBar
+
+    if enableSell
+        float minOpen = na
+        int   minOff  = na
+        int   gCount  = 0
+
+        if candleMode == "Consecutive Run at High/Low"
+            int startOff = na
+            int maxGap = math.min(maxGapFromSwing, bar_index - swingRight)
+            for g = 0 to maxGap
+                off = swingRight + g
+                if isGreen(off)
+                    startOff := off
+                    break
+
+            if not na(startOff)
+                int maxWalk = math.min(100, bar_index - startOff)
+                for k = 0 to maxWalk
+                    off = startOff + k
+                    if isGreen(off)
+                        gCount += 1
+                        if na(minOpen) or open[off] < minOpen
+                            minOpen := open[off]
+                            minOff  := off
+                    else
+                        break
+        else
+            int maxBack = math.min(lookbackBars - 1, bar_index - swingRight)
+            for k = 0 to maxBack
+                off = swingRight + k
+                if isGreen(off)
+                    gCount += 1
+                    if na(minOpen) or open[off] < minOpen
+                        minOpen := open[off]
+                        minOff  := off
+
+        if not na(minOpen) and not na(minOff)
+            lowestGreenOp := minOpen
+            sellOriginBar := bar_index - minOff
+            greenCount    := gCount
+            sellArmedAt   := bar_index
+            sellArmed     := true
+
+            if showSwingLbl
+                label.new(lastHighBar, lastHighPrice, "HIGH", style=label.style_label_down, color=color.new(color.red, 30), textcolor=color.white, size=size.tiny)
+
+            if showOriginLbl
+                label.new(sellOriginBar, lowestGreenOp, "G-OPEN", style=label.style_label_up, color=color.new(color.orange, 15), textcolor=color.black, size=size.tiny)
+
+            if showBreakLine
+                sellBreakLine := line.new(sellOriginBar, lowestGreenOp, bar_index, lowestGreenOp, color=color.new(color.orange, 0), style=line.style_dashed, width=2)
+
+            if showSwingLine
+                sellHighLine := line.new(lastHighBar, lastHighPrice, bar_index, lastHighPrice, color=color.new(color.red, 45), style=line.style_dotted, width=1)
+
+// ============================================================================
+// 6. BUY SETUP: LOW AFTER LAST HIGH -> HIGHEST RED OPEN NEAR THAT LOW
+// ============================================================================
+pl = ta.pivotlow(low, swingLeft, swingRight)
+
+var bool  buyArmed     = false
+var float lastLowPrice = na
+var int   lastLowBar   = na
+var float highestRedOp = na
+var int   buyOriginBar = na
+var int   redCount     = 0
+var int   buyArmedAt   = na
+var line  buyBreakLine = na
+var line  buyLowLine   = na
+
+if enableBuy and not na(pl)
+    lowBar      = bar_index - swingRight
+    afterHighOk = not requireLowAfterHigh or (not na(lastHighBar) and lowBar > lastHighBar)
+
+    if afterHighOk
+        float maxOpen = na
+        int   maxOff  = na
+        int   rCount  = 0
+
+        if candleMode == "Consecutive Run at High/Low"
+            int startOff = na
+            int maxGap = math.min(maxGapFromSwing, bar_index - swingRight)
+            for g = 0 to maxGap
+                off = swingRight + g
+                if isRed(off)
+                    startOff := off
+                    break
+
+            if not na(startOff)
+                int maxWalk = math.min(100, bar_index - startOff)
+                for k = 0 to maxWalk
+                    off = startOff + k
+                    if isRed(off)
+                        rCount += 1
+                        if na(maxOpen) or open[off] > maxOpen
+                            maxOpen := open[off]
+                            maxOff  := off
+                    else
+                        break
+        else
+            int maxBack = math.min(lookbackBars - 1, bar_index - swingRight)
+            for k = 0 to maxBack
+                off = swingRight + k
+                if isRed(off)
+                    rCount += 1
+                    if na(maxOpen) or open[off] > maxOpen
+                        maxOpen := open[off]
+                        maxOff  := off
+
+        if not na(maxOpen) and not na(maxOff)
+            lastLowPrice := pl
+            lastLowBar   := lowBar
+            highestRedOp := maxOpen
+            buyOriginBar := bar_index - maxOff
+            redCount     := rCount
+            buyArmedAt   := bar_index
+            buyArmed     := true
+
+            if showSwingLbl
+                label.new(lastLowBar, lastLowPrice, "LOW", style=label.style_label_up, color=color.new(color.green, 25), textcolor=color.white, size=size.tiny)
+
+            if showOriginLbl
+                label.new(buyOriginBar, highestRedOp, "R-OPEN", style=label.style_label_down, color=color.new(color.aqua, 15), textcolor=color.black, size=size.tiny)
+
+            if showBreakLine
+                buyBreakLine := line.new(buyOriginBar, highestRedOp, bar_index, highestRedOp, color=color.new(color.aqua, 0), style=line.style_dashed, width=2)
+
+            if showSwingLine
+                buyLowLine := line.new(lastLowBar, lastLowPrice, bar_index, lastLowPrice, color=color.new(color.lime, 45), style=line.style_dotted, width=1)
+
+// ============================================================================
+// 7. EXTEND ACTIVE LINES & EXPIRE OLD SETUPS
+// ============================================================================
+if sellArmed
+    if high > lastHighPrice
+        lastHighPrice := high
+        lastHighBar   := bar_index
+        if showSwingLine and not na(sellHighLine)
+            line.set_y1(sellHighLine, lastHighPrice)
+            line.set_y2(sellHighLine, lastHighPrice)
+    if showBreakLine and not na(sellBreakLine)
+        line.set_x2(sellBreakLine, bar_index)
+    if showSwingLine and not na(sellHighLine)
+        line.set_x2(sellHighLine, bar_index)
+    if useMaxWait and (bar_index - sellArmedAt > maxWaitBars)
+        sellArmed := false
+
+if buyArmed
+    if low < lastLowPrice
+        lastLowPrice := low
+        lastLowBar   := bar_index
+        if showSwingLine and not na(buyLowLine)
+            line.set_y1(buyLowLine, lastLowPrice)
+            line.set_y2(buyLowLine, lastLowPrice)
+    if showBreakLine and not na(buyBreakLine)
+        line.set_x2(buyBreakLine, bar_index)
+    if showSwingLine and not na(buyLowLine)
+        line.set_x2(buyLowLine, bar_index)
+    if useMaxWait and (bar_index - buyArmedAt > maxWaitBars)
+        buyArmed := false
+
+// ============================================================================
+// 8. HIGH-QUALITY CONFIRMATIONS & ORDER EXECUTION
+// ============================================================================
+emaFast               = ta.ema(close, emaFastLen)
+emaSlow               = ta.ema(close, emaSlowLen)
+vwapVal               = ta.vwap(hlc3)
+rsiVal                = ta.rsi(close, rsiLen)
+volSma                = ta.sma(volume, 20)
+atrVal                = ta.atr(atrLen)
+[diPlus, diMinus, adxVal] = ta.dmi(adxLen, adxLen)
+
+// Non-repainting Higher-Timeframe EMA Trend
+htfClose = request.security(syminfo.tickerid, htfTf, close[1], barmerge.gaps_off, barmerge.lookahead_off)
+htfEma   = request.security(syminfo.tickerid, htfTf, ta.ema(close, htfEmaLen)[1], barmerge.gaps_off, barmerge.lookahead_off)
+
+plot(useRibbonConf ? emaFast : na, "Fast EMA", color=color.new(color.aqua, 35),   linewidth=1)
+plot(useRibbonConf ? emaSlow : na, "Slow EMA", color=color.new(color.white, 40),  linewidth=2)
+plot(useVwapConf   ? vwapVal : na, "VWAP",     color=color.new(color.yellow, 35), linewidth=1, style=plot.style_circles)
+
+// Track Cooldown After Trade Close
+var int lastCloseBar = na
+if strategy.position_size == 0 and strategy.position_size[1] != 0
+    lastCloseBar := bar_index
+cooldownOk = na(lastCloseBar) or (bar_index - lastCloseBar >= cooldownBars)
+
+// Individual Confirmations
+cRange     = high - low
+bodyRatio  = cRange > 0 ? (math.abs(close - open) / cRange) : 0.0
+volOk      = not useVolConf  or (volume > volSma * volMult)
+candleAtrOk = not useAtrFilter or (cRange <= atrVal * maxCandleAtr)
+
+sellHtfOk    = not useHtfTrend   or (htfClose < htfEma)
+buyHtfOk     = not useHtfTrend   or (htfClose > htfEma)
+
+sellRibbonOk = not useRibbonConf or (close < emaFast and emaFast < emaSlow and emaSlow < emaSlow[3])
+buyRibbonOk  = not useRibbonConf or (close > emaFast and emaFast > emaSlow and emaSlow > emaSlow[3])
+
+sellAdxOk    = not useAdxConf    or (adxVal >= adxMin and diMinus > diPlus)
+buyAdxOk     = not useAdxConf    or (adxVal >= adxMin and diPlus  > diMinus)
+
+sellBodyOk   = not useBodyConf   or (close < open and bodyRatio >= minBodyRatio)
+buyBodyOk    = not useBodyConf   or (close > open and bodyRatio >= minBodyRatio)
+
+sellRsiOk    = not useRsiConf    or (rsiVal > 30 and rsiVal < 50 and rsiVal < rsiVal[1])
+buyRsiOk     = not useRsiConf    or (rsiVal > 50 and rsiVal < 70 and rsiVal > rsiVal[1])
+
+sellVwapOk   = not useVwapConf   or (close < vwapVal)
+buyVwapOk    = not useVwapConf   or (close > vwapVal)
+
+// Risk & ATR SL Buffer Calculations (0.01 Lot / $6 Max Loss incl. fees)
+estRoundFee = lotSize * close * (feePct / 100.0)
+maxSlMove   = math.max(10.0, (maxLossUsd - estRoundFee) / lotSize)
+slBuf       = atrVal * slAtrBuf
+
+rawSellSl     = sellArmed ? (lastHighPrice + slBuf) : na
+rawSellDist   = not na(rawSellSl) ? (rawSellSl - close) : na
+sellSlAtrOk   = not useAtrFilter or (not na(rawSellDist) and rawSellDist >= atrVal * minSlAtr)
+sellWithinMax = maxLossMode == "Cap SL at Max Loss" or (not na(rawSellDist) and rawSellDist <= maxSlMove)
+
+rawBuySl      = buyArmed ? (lastLowPrice - slBuf) : na
+rawBuyDist    = not na(rawBuySl) ? (close - rawBuySl) : na
+buySlAtrOk    = not useAtrFilter or (not na(rawBuyDist) and rawBuyDist >= atrVal * minSlAtr)
+buyWithinMax  = maxLossMode == "Cap SL at Max Loss" or (not na(rawBuyDist) and rawBuyDist <= maxSlMove)
+
+sellConfOk = sellHtfOk and sellRibbonOk and sellAdxOk and sellBodyOk and volOk and sellRsiOk and sellVwapOk and candleAtrOk and sellSlAtrOk
+buyConfOk  = buyHtfOk  and buyRibbonOk  and buyAdxOk  and buyBodyOk  and volOk and buyRsiOk  and buyVwapOk  and candleAtrOk and buySlAtrOk
+
+// Final Confirmed Order Triggers (on candle close)
+sellOrderTrigger = enableSell and sellArmed and sellConfOk and cooldownOk and strategy.position_size == 0 and close < lowestGreenOp and lastHighPrice > close and sellWithinMax
+buyOrderTrigger  = enableBuy  and buyArmed  and buyConfOk  and cooldownOk and strategy.position_size == 0 and close > highestRedOp  and lastLowPrice  < close and buyWithinMax and not sellOrderTrigger
+
+var float  activeEntry  = na
+var float  activeSL     = na
+var float  activeSlDist = na
+var float  activeTP     = na
+var bool   beHit        = false
+var bool   slAdjusted   = false
+var string lastSigType  = "WAIT"
+
+if sellOrderTrigger
+    entryPx    = close
+    slPx       = math.min(rawSellSl, entryPx + maxSlMove)
+    slDist     = slPx - entryPx
+    tpPx       = entryPx - (slDist * rrRatio)
+    actualRisk = slDist * lotSize
+
+    activeEntry  := entryPx
+    activeSL     := slPx
+    activeSlDist := slDist
+    activeTP     := useFixedTp ? tpPx : na
+    beHit        := false
+    slAdjusted   := false
+    lastSigType  := "SELL"
+    sellArmed    := false
+
+    if showBreakLine and not na(sellBreakLine)
+        line.set_x2(sellBreakLine, bar_index)
+        line.set_color(sellBreakLine, color.new(color.red, 0))
+
+    msgSell = "SELL ORDER (" + str.tostring(lotSize, "#.###") + " Lot) | Entry: " + str.tostring(entryPx, format.mintick) +
+              " | SL: " + str.tostring(slPx, format.mintick) +
+              (useFixedTp ? (" | TP: " + str.tostring(tpPx, format.mintick)) : " | Exit: Trail SL") +
+              " | Risk: $" + str.tostring(actualRisk, "#.##")
+
+    strategy.entry("SELL", strategy.short, qty=lotSize, alert_message=msgSell)
+    strategy.exit("SELL EXIT", from_entry="SELL", stop=slPx, limit=useFixedTp ? tpPx : na)
+    alert(msgSell, alert.freq_once_per_bar_close)
+
+if buyOrderTrigger
+    entryPx    = close
+    slPx       = math.max(rawBuySl, entryPx - maxSlMove)
+    slDist     = entryPx - slPx
+    tpPx       = entryPx + (slDist * rrRatio)
+    actualRisk = slDist * lotSize
+
+    activeEntry  := entryPx
+    activeSL     := slPx
+    activeSlDist := slDist
+    activeTP     := useFixedTp ? tpPx : na
+    beHit        := false
+    slAdjusted   := false
+    lastSigType  := "BUY"
+    buyArmed     := false
+
+    if showBreakLine and not na(buyBreakLine)
+        line.set_x2(buyBreakLine, bar_index)
+        line.set_color(buyBreakLine, color.new(color.lime, 0))
+
+    msgBuy = "BUY ORDER (" + str.tostring(lotSize, "#.###") + " Lot) | Entry: " + str.tostring(entryPx, format.mintick) +
+             " | SL: " + str.tostring(slPx, format.mintick) +
+             (useFixedTp ? (" | TP: " + str.tostring(tpPx, format.mintick)) : " | Exit: Trail SL") +
+             " | Risk: $" + str.tostring(actualRisk, "#.##")
+
+    strategy.entry("BUY", strategy.long, qty=lotSize, alert_message=msgBuy)
+    strategy.exit("BUY EXIT", from_entry="BUY", stop=slPx, limit=useFixedTp ? tpPx : na)
+    alert(msgBuy, alert.freq_once_per_bar_close)
+
+// ============================================================================
+// 9. AUTO PROFIT-LOCK (BE+) + SMART TRAILING SL ON NEW SETUP (CLOSE BY SL)
+// ============================================================================
+feeBuf = (feePct / 100.0) + 0.0001
+
+if strategy.position_size < 0 and not na(activeSL)
+    if useAutoBe and not beHit and not na(activeSlDist) and low <= activeEntry - (activeSlDist * beTriggerR)
+        beHit := true
+        beSl   = activeEntry * (1.0 - feeBuf) - (activeSlDist * beLockR)
+        if beSl < activeSL
+            activeSL   := beSl
+            slAdjusted := true
+            label.new(bar_index, activeSL, "SL -> BE+", style=label.style_label_down, color=color.new(color.lime, 15), textcolor=color.black, size=size.tiny)
+            alert("SELL SL LOCKED IN PROFIT (BE+): " + str.tostring(activeSL, format.mintick), alert.freq_once_per_bar_close)
+
+    if useTrailSl
+        float candSellSl = na
+        if trailMode == "New Setup Break" and sellArmed and close < lowestGreenOp
+            candSellSl := lastHighPrice + slBuf
+            sellArmed  := false
+            if showBreakLine and not na(sellBreakLine)
+                line.set_x2(sellBreakLine, bar_index)
+                line.set_color(sellBreakLine, color.new(color.aqua, 0))
+        else if trailMode == "Every New Swing High/Low" and not na(ph)
+            candSellSl := ph + slBuf
+
+        // Only tighten SL downward (never widen SL)
+        if not na(candSellSl) and candSellSl < activeSL and candSellSl > close
+            activeSL   := candSellSl
+            slAdjusted := true
+            label.new(bar_index, activeSL, "SL ADJ", style=label.style_label_down, color=color.new(color.aqua, 10), textcolor=color.black, size=size.tiny)
+            alert("SELL SL UPDATED (NEW SETUP) -> " + str.tostring(activeSL, format.mintick), alert.freq_once_per_bar_close)
+
+    strategy.exit("SELL EXIT", from_entry="SELL", stop=activeSL, limit=useFixedTp ? activeTP : na)
+
+if strategy.position_size > 0 and not na(activeSL)
+    if useAutoBe and not beHit and not na(activeSlDist) and high >= activeEntry + (activeSlDist * beTriggerR)
+        beHit := true
+        beSl   = activeEntry * (1.0 + feeBuf) + (activeSlDist * beLockR)
+        if beSl > activeSL
+            activeSL   := beSl
+            slAdjusted := true
+            label.new(bar_index, activeSL, "SL -> BE+", style=label.style_label_up, color=color.new(color.lime, 15), textcolor=color.black, size=size.tiny)
+            alert("BUY SL LOCKED IN PROFIT (BE+): " + str.tostring(activeSL, format.mintick), alert.freq_once_per_bar_close)
+
+    if useTrailSl
+        float candBuySl = na
+        if trailMode == "New Setup Break" and buyArmed and close > highestRedOp
+            candBuySl := lastLowPrice - slBuf
+            buyArmed  := false
+            if showBreakLine and not na(buyBreakLine)
+                line.set_x2(buyBreakLine, bar_index)
+                line.set_color(buyBreakLine, color.new(color.aqua, 0))
+        else if trailMode == "Every New Swing High/Low" and not na(pl)
+            candBuySl := pl - slBuf
+
+        // Only tighten SL upward (never widen SL)
+        if not na(candBuySl) and candBuySl > activeSL and candBuySl < close
+            activeSL   := candBuySl
+            slAdjusted := true
+            label.new(bar_index, activeSL, "SL ADJ", style=label.style_label_up, color=color.new(color.aqua, 10), textcolor=color.black, size=size.tiny)
+            alert("BUY SL UPDATED (NEW SETUP) -> " + str.tostring(activeSL, format.mintick), alert.freq_once_per_bar_close)
+
+    strategy.exit("BUY EXIT", from_entry="BUY", stop=activeSL, limit=useFixedTp ? activeTP : na)
+
+if strategy.position_size == 0 and not sellOrderTrigger and not buyOrderTrigger
+    activeEntry  := na
+    activeSL     := na
+    activeSlDist := na
+    activeTP     := na
+    beHit        := false
+    slAdjusted   := false
+
+// ============================================================================
+// 10. VISUAL SIGNALS & SL / TP ZONES
+// ============================================================================
+plotshape(sellOrderTrigger, title="Sell Order", text="SELL", style=shape.labeldown, location=location.abovebar, color=color.new(color.red, 0),  textcolor=color.white, size=size.small)
+plotshape(buyOrderTrigger,  title="Buy Order",  text="BUY",  style=shape.labelup,   location=location.belowbar, color=color.new(color.lime, 0), textcolor=color.black, size=size.small)
+
+pEntry = plot(strategy.position_size != 0 ? activeEntry : na, "Entry", color=color.new(color.gray, 20), style=plot.style_linebr, linewidth=1)
+pSL    = plot(strategy.position_size != 0 ? activeSL    : na, "SL",    color=slAdjusted ? color.new(color.aqua, 0) : color.new(color.red, 0), style=plot.style_linebr, linewidth=2)
+pTP    = plot(strategy.position_size != 0 and useFixedTp ? activeTP : na, "TP", color=color.new(color.lime, 0), style=plot.style_linebr, linewidth=2)
+
+fill(pEntry, pSL, color=slAdjusted ? color.new(color.aqua, 88) : color.new(color.red, 85), title="Risk / Trail Zone")
+fill(pEntry, pTP, color=color.new(color.lime, 85), title="Reward Zone")
+
+// ============================================================================
+// 11. ON-CHART PERFORMANCE & STATUS PANEL
+// ============================================================================
+var table panel = table.new(position.top_right, 2, 12, bgcolor=color.new(#12161f, 10), border_color=color.new(color.gray, 60), border_width=1)
+
+if showPanel and barstate.islast
+    sellScore = (sellHtfOk ? 1 : 0) + (sellRibbonOk ? 1 : 0) + (sellAdxOk ? 1 : 0) + (sellBodyOk ? 1 : 0) + (volOk ? 1 : 0) + (sellRsiOk ? 1 : 0) + (sellVwapOk ? 1 : 0) + ((candleAtrOk and sellSlAtrOk) ? 1 : 0)
+    buyScore  = (buyHtfOk  ? 1 : 0) + (buyRibbonOk  ? 1 : 0) + (buyAdxOk  ? 1 : 0) + (buyBodyOk  ? 1 : 0) + (volOk ? 1 : 0) + (buyRsiOk  ? 1 : 0) + (buyVwapOk  ? 1 : 0) + ((candleAtrOk and buySlAtrOk) ? 1 : 0)
+
+    totalTrades = strategy.closedtrades
+    winRate     = totalTrades > 0 ? (strategy.wintrades / totalTrades) * 100.0 : na
+    pf          = math.abs(strategy.grossloss) > 0 ? (strategy.grossprofit / math.abs(strategy.grossloss)) : na
+    htfBiasTxt  = htfClose > htfEma ? "BULL (" + htfTf + ")" : "BEAR (" + htfTf + ")"
+
+    table.cell(panel, 0, 0, "HL Open Pro B/S", text_color=color.white, bgcolor=color.new(#1e293b, 0), text_size=size.small)
+    table.cell(panel, 1, 0, str.tostring(lotSize, "#.###") + " BTC | $" + str.tostring(accBalance, "#.##"), text_color=color.aqua, bgcolor=color.new(#1e293b, 0), text_size=size.small)
+
+    table.cell(panel, 0, 1, "Win Rate / Trades", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 1, not na(winRate) ? str.tostring(winRate, "#.#") + "% (" + str.tostring(totalTrades) + ")" : "0 Trades", text_color=(not na(winRate) and winRate >= 50) ? color.lime : color.orange, text_size=size.small)
+
+    table.cell(panel, 0, 2, "Profit Factor", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 2, not na(pf) ? str.tostring(pf, "#.##") : "-", text_color=(not na(pf) and pf >= 1.5) ? color.lime : color.yellow, text_size=size.small)
+
+    table.cell(panel, 0, 3, "HTF Trend Bias", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 3, htfBiasTxt, text_color=htfClose > htfEma ? color.lime : color.red, text_size=size.small)
+
+    table.cell(panel, 0, 4, "SELL Setup", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 4, sellArmed ? "ARMED (" + str.tostring(sellScore) + "/8)" : "WAITING HIGH", text_color=sellArmed ? (sellScore == 8 ? color.red : color.orange) : color.gray, text_size=size.small)
+
+    table.cell(panel, 0, 5, "High / G-Open", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 5, sellArmed ? str.tostring(lastHighPrice, format.mintick) + " / " + str.tostring(lowestGreenOp, format.mintick) : "-", text_color=color.orange, text_size=size.small)
+
+    table.cell(panel, 0, 6, "BUY Setup", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 6, buyArmed ? "ARMED (" + str.tostring(buyScore) + "/8)" : "WAITING LOW", text_color=buyArmed ? (buyScore == 8 ? color.lime : color.aqua) : color.gray, text_size=size.small)
+
+    table.cell(panel, 0, 7, "Low / R-Open", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 7, buyArmed ? str.tostring(lastLowPrice, format.mintick) + " / " + str.tostring(highestRedOp, format.mintick) : "-", text_color=color.aqua, text_size=size.small)
+
+    table.cell(panel, 0, 8, "ADX / RSI", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 8, str.tostring(adxVal, "#.#") + " | RSI " + str.tostring(rsiVal, "#.#"), text_color=adxVal >= adxMin ? color.lime : color.gray, text_size=size.small)
+
+    table.cell(panel, 0, 9, "Exit Mode", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 9, useFixedTp ? "Trail SL + TP 1:" + str.tostring(rrRatio, "#.#") : "Trail SL + BE+", text_color=color.yellow, text_size=size.small)
+
+    table.cell(panel, 0, 10, "Position", text_color=color.silver, text_size=size.small)
+    posTxt = strategy.position_size < 0 ? (slAdjusted ? "IN SELL (SL ADJ)" : "IN SELL") : strategy.position_size > 0 ? (slAdjusted ? "IN BUY (SL ADJ)" : "IN BUY") : "FLAT"
+    posCol = slAdjusted ? color.aqua : strategy.position_size < 0 ? color.red : strategy.position_size > 0 ? color.lime : color.gray
+    table.cell(panel, 1, 10, posTxt, text_color=posCol, text_size=size.small)
+
+    table.cell(panel, 0, 11, "Active SL", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 11, strategy.position_size != 0 ? str.tostring(activeSL, format.mintick) : "-", text_color=slAdjusted ? color.aqua : color.red, text_size=size.small)

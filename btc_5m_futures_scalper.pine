@@ -1,0 +1,251 @@
+//@version=5
+strategy(
+     title               = "BTC 5m Futures Scalper Pro ($15 Account)",
+     shorttitle          = "BTC 5m Pro",
+     overlay             = true,
+     initial_capital     = 15,
+     default_qty_type    = strategy.percent_of_equity,
+     default_qty_value   = 100,
+     commission_type     = strategy.commission.percent,
+     commission_value    = 0.04,
+     margin_long         = 0,
+     margin_short        = 0,
+     pyramiding          = 0,
+     calc_on_every_tick  = false
+ )
+
+// ============================================================================
+// 1. INPUTS — ACCOUNT & FUTURES RISK SETTINGS
+// ============================================================================
+grpRisk     = "Account & Futures Risk Settings"
+accBalance  = input.float(15.0,  "Account Balance (USD)",          minval=1.0,  step=1.0,  group=grpRisk)
+riskUsd     = input.float(6.0,   "Max Risk / Margin per Trade ($)", minval=0.5, step=0.5,  group=grpRisk)
+leverage    = input.int(1000,    "Leverage (x)",                   minval=1,    maxval=1000, group=grpRisk)
+rrRatio     = input.float(3.0,   "Risk : Reward Ratio (TP)",       minval=1.0,  step=0.25, group=grpRisk)
+feePct      = input.float(0.08,  "Est. Round-Trip Fee (%)",        minval=0.0,  step=0.01, group=grpRisk, tooltip="Entry + Exit fee total. Ex: 0.04% x 2 = 0.08%")
+
+// ============================================================================
+// 2. INPUTS — STOP LOSS & BREAKEVEN SETTINGS
+// ============================================================================
+grpSL        = "Stop Loss & Breakeven Settings"
+slMode       = input.string("ATR", "Stop Loss Mode", options=["ATR", "Fixed %"], group=grpSL)
+atrLen       = input.int(14,      "ATR Length",                     minval=1,    group=grpSL)
+atrMult      = input.float(2.0,   "ATR Multiplier (for ATR Mode)",  minval=0.5,  step=0.1, group=grpSL)
+fixedSlPct   = input.float(0.07,  "Fixed SL % (for Fixed % Mode)",  minval=0.02, step=0.01, group=grpSL)
+useBreakeven = input.bool(true,   "Auto Move SL to Breakeven",      group=grpSL, tooltip="Moves SL to Entry + Fees once trade reaches BE Trigger R")
+beTriggerR   = input.float(1.2,   "Breakeven Trigger (R Multiple)", minval=0.5,  step=0.1, group=grpSL)
+
+// ============================================================================
+// 3. INPUTS — HIGH-PF STRATEGY & FILTERS
+// ============================================================================
+grpStrat    = "Strategy & Signal Filters"
+emaFastLen  = input.int(9,       "Fast EMA",                       minval=2,    group=grpStrat)
+emaMidLen   = input.int(21,      "Mid EMA (Pullback Zone)",        minval=5,    group=grpStrat)
+emaSlowLen  = input.int(50,      "Slow EMA (Momentum Ribbon)",     minval=20,   group=grpStrat)
+emaTrendLen = input.int(200,     "Trend EMA",                      minval=50,   group=grpStrat)
+useTrendFlt = input.bool(true,   "Use Full EMA Ribbon + Slope",    group=grpStrat)
+useVwapFlt  = input.bool(true,   "Use VWAP Filter",                group=grpStrat)
+useAdxFlt   = input.bool(true,   "Use ADX Trend Strength Filter",  group=grpStrat)
+adxLen      = input.int(14,      "ADX Length",                     minval=5,    group=grpStrat)
+adxMin      = input.float(18.0,  "Minimum ADX (Avoid Chop)",       minval=10.0, step=1.0, group=grpStrat)
+useVolFlt   = input.bool(true,   "Use Volume Confirmation",        group=grpStrat)
+volMult     = input.float(1.0,   "Volume SMA Multiplier",          minval=0.5,  step=0.1, group=grpStrat)
+rsiLen      = input.int(14,      "RSI Length",                     minval=2,    group=grpStrat)
+bodyMinPct  = input.float(0.40,  "Min Candle Body Ratio (0-1)",    minval=0.1,  maxval=0.9, step=0.05, group=grpStrat)
+minBarsGap  = input.int(4,       "Cooldown Bars Between Signals",  minval=1,    group=grpStrat)
+
+// ============================================================================
+// 4. INDICATORS
+// ============================================================================
+emaFast   = ta.ema(close, emaFastLen)
+emaMid    = ta.ema(close, emaMidLen)
+emaSlow   = ta.ema(close, emaSlowLen)
+emaTrend  = ta.ema(close, emaTrendLen)
+vwapVal   = ta.vwap(hlc3)
+rsiVal    = ta.rsi(close, rsiLen)
+atrVal    = ta.atr(atrLen)
+volSma    = ta.sma(volume, 20)
+[_, _, adxVal] = ta.dmi(adxLen, adxLen)
+
+// Plot EMAs & VWAP
+plot(emaFast,  "EMA 9",   color=color.new(color.aqua, 25),   linewidth=1)
+plot(emaMid,   "EMA 21",  color=color.new(color.orange, 25), linewidth=1)
+plot(emaSlow,  "EMA 50",  color=color.new(color.purple, 30), linewidth=1)
+plot(emaTrend, "EMA 200", color=color.new(color.white, 45),  linewidth=2)
+plot(vwapVal,  "VWAP",    color=color.new(color.yellow, 35), linewidth=1, style=plot.style_circles)
+
+// ============================================================================
+// 5. ENTRY CONDITIONS (HIGH-SELECTIVITY, NON-REPAINTING ON BAR CLOSE)
+// ============================================================================
+var int lastSignalBar = na
+cooldownOk = na(lastSignalBar) or (bar_index - lastSignalBar >= minBarsGap)
+
+// Full Ribbon Alignment + EMA 50 Slope
+longTrendOk  = not useTrendFlt or (close > emaTrend and emaFast > emaMid and emaMid > emaSlow and emaSlow > emaSlow[3])
+shortTrendOk = not useTrendFlt or (close < emaTrend and emaFast < emaMid and emaMid < emaSlow and emaSlow < emaSlow[3])
+
+longVwapOk   = not useVwapFlt or (close > vwapVal)
+shortVwapOk  = not useVwapFlt or (close < vwapVal)
+
+adxOk        = not useAdxFlt or (adxVal >= adxMin)
+volOk        = not useVolFlt or (volume > volSma * volMult)
+
+// Deeper Pullback to EMA 21 + Strong Reclaim Close past EMA 9
+candleRange  = high - low
+bullPullback = candleRange > 0 and low <= emaMid and close > emaFast and close > open and (close - open) > (candleRange * bodyMinPct)
+bearPullback = candleRange > 0 and high >= emaMid and close < emaFast and close < open and (open - close) > (candleRange * bodyMinPct)
+
+// RSI Momentum Zone
+rsiLongOk    = rsiVal > 48 and rsiVal < 68 and rsiVal > rsiVal[1]
+rsiShortOk   = rsiVal < 52 and rsiVal > 32 and rsiVal < rsiVal[1]
+
+longSignal   = strategy.position_size == 0 and cooldownOk and adxOk and longTrendOk  and longVwapOk  and volOk and bullPullback and rsiLongOk
+shortSignal  = strategy.position_size == 0 and cooldownOk and adxOk and shortTrendOk and shortVwapOk and volOk and bearPullback and rsiShortOk
+
+// ============================================================================
+// 6. STOP LOSS, TAKE PROFIT, BREAKEVEN & FUTURES RISK MATH
+// ============================================================================
+calcSlDist(price) =>
+    slMode == "ATR" ? (atrVal * atrMult) : (price * (fixedSlPct / 100.0))
+
+currentSlDist   = calcSlDist(close)
+currentSlPct    = (currentSlDist / close) * 100.0
+approxLiqPct    = (100.0 / leverage) * 0.85
+safeMaxLev      = currentSlPct > 0 ? int(math.min(1000, math.max(1, math.floor(85.0 / currentSlPct)))) : 1
+liqBeforeSl     = currentSlPct >= approxLiqPct
+
+// Risk-based Notional Size (capped by Isolated Margin * Leverage)
+riskNotional    = currentSlPct > 0 ? (riskUsd / (currentSlPct / 100.0)) : 0.0
+maxNotional     = riskUsd * leverage
+posNotional     = math.min(riskNotional, maxNotional)
+marginNeeded    = posNotional / leverage
+qtyBtc          = posNotional / close
+estFeeUsd       = posNotional * (feePct / 100.0)
+grossProfitUsd  = (posNotional * (currentSlPct * rrRatio / 100.0))
+netProfitUsd    = grossProfitUsd - estFeeUsd
+
+// Track Active Trade Levels
+var float activeEntry  = na
+var float activeSL     = na
+var float activeTP     = na
+var float activeSlDist = na
+var bool  beMoved      = false
+var string activeDir   = "WAIT"
+
+if longSignal
+    lastSignalBar := bar_index
+    slDist         = calcSlDist(close)
+    activeEntry   := close
+    activeSlDist  := slDist
+    activeSL      := close - slDist
+    activeTP      := close + (slDist * rrRatio)
+    beMoved       := false
+    activeDir     := "LONG"
+
+    msgLong = "BTC 5m PRO LONG | Entry: " + str.tostring(activeEntry, "#.##") +
+              " | SL: " + str.tostring(activeSL, "#.##") +
+              " | TP: " + str.tostring(activeTP, "#.##") +
+              " | Size: $" + str.tostring(posNotional, "#.##") +
+              " | SafeLev: <=" + str.tostring(safeMaxLev) + "x"
+
+    strategy.entry("LONG", strategy.long, qty=qtyBtc, alert_message=msgLong)
+    strategy.exit("LONG EXIT", from_entry="LONG", stop=activeSL, limit=activeTP)
+    alert(msgLong, alert.freq_once_per_bar_close)
+
+if shortSignal
+    lastSignalBar := bar_index
+    slDist         = calcSlDist(close)
+    activeEntry   := close
+    activeSlDist  := slDist
+    activeSL      := close + slDist
+    activeTP      := close - (slDist * rrRatio)
+    beMoved       := false
+    activeDir     := "SHORT"
+
+    msgShort = "BTC 5m PRO SHORT | Entry: " + str.tostring(activeEntry, "#.##") +
+               " | SL: " + str.tostring(activeSL, "#.##") +
+               " | TP: " + str.tostring(activeTP, "#.##") +
+               " | Size: $" + str.tostring(posNotional, "#.##") +
+               " | SafeLev: <=" + str.tostring(safeMaxLev) + "x"
+
+    strategy.entry("SHORT", strategy.short, qty=qtyBtc, alert_message=msgShort)
+    strategy.exit("SHORT EXIT", from_entry="SHORT", stop=activeSL, limit=activeTP)
+    alert(msgShort, alert.freq_once_per_bar_close)
+
+// Auto Breakeven Management while Trade is Open
+feeBuffer = (feePct / 100.0) + 0.0001
+if strategy.position_size > 0 and not na(activeEntry)
+    if useBreakeven and not beMoved and high >= activeEntry + (activeSlDist * beTriggerR)
+        activeSL := activeEntry * (1.0 + feeBuffer)
+        beMoved  := true
+    strategy.exit("LONG EXIT", from_entry="LONG", stop=activeSL, limit=activeTP)
+
+if strategy.position_size < 0 and not na(activeEntry)
+    if useBreakeven and not beMoved and low <= activeEntry - (activeSlDist * beTriggerR)
+        activeSL := activeEntry * (1.0 - feeBuffer)
+        beMoved  := true
+    strategy.exit("SHORT EXIT", from_entry="SHORT", stop=activeSL, limit=activeTP)
+
+if strategy.position_size == 0 and not longSignal and not shortSignal
+    activeEntry  := na
+    activeSL     := na
+    activeTP     := na
+    activeSlDist := na
+    beMoved      := false
+
+// ============================================================================
+// 7. VISUAL SIGNALS & SL/TP LINES
+// ============================================================================
+plotshape(longSignal,  title="Buy Signal",  text="LONG",  style=shape.labelup,   location=location.belowbar, color=color.new(color.lime, 0), textcolor=color.black, size=size.small)
+plotshape(shortSignal, title="Sell Signal", text="SHORT", style=shape.labeldown, location=location.abovebar, color=color.new(color.red, 0),  textcolor=color.white, size=size.small)
+
+pEntry = plot(strategy.position_size != 0 ? activeEntry : na, "Entry", color=color.new(color.gray, 20),  style=plot.style_linebr, linewidth=1)
+pSL    = plot(strategy.position_size != 0 ? activeSL    : na, "SL",    color=beMoved ? color.new(color.aqua, 0) : color.new(color.red, 0), style=plot.style_linebr, linewidth=2)
+pTP    = plot(strategy.position_size != 0 ? activeTP    : na, "TP",    color=color.new(color.lime, 0),   style=plot.style_linebr, linewidth=2)
+
+fill(pEntry, pSL, color=beMoved ? color.new(color.aqua, 88) : color.new(color.red, 85), title="Risk Zone")
+fill(pEntry, pTP, color=color.new(color.lime, 85), title="Reward Zone")
+
+// ============================================================================
+// 8. ON-CHART FUTURES RISK & LIQUIDATION PANEL
+// ============================================================================
+var table panel = table.new(position.top_right, 2, 12, bgcolor=color.new(#12161f, 10), border_color=color.new(color.gray, 60), border_width=1)
+
+if barstate.islast
+    table.cell(panel, 0, 0, "BTC 5m Pro Panel", text_color=color.white, bgcolor=color.new(#1e293b, 0), text_size=size.small)
+    table.cell(panel, 1, 0, str.tostring(leverage) + "x | $" + str.tostring(accBalance, "#.##"), text_color=color.aqua, bgcolor=color.new(#1e293b, 0), text_size=size.small)
+
+    table.cell(panel, 0, 1, "Risk / Trade", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 1, "$" + str.tostring(riskUsd, "#.##") + " (" + str.tostring((riskUsd / accBalance) * 100, "#.#") + "%)", text_color=color.white, text_size=size.small)
+
+    table.cell(panel, 0, 2, "Position Size", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 2, "$" + str.tostring(posNotional, "#.##") + " (" + str.tostring(qtyBtc, "#.####") + " BTC)", text_color=color.white, text_size=size.small)
+
+    table.cell(panel, 0, 3, "Margin Needed", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 3, "$" + str.tostring(marginNeeded, "#.##"), text_color=color.white, text_size=size.small)
+
+    table.cell(panel, 0, 4, "Current SL Dist", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 4, str.tostring(currentSlPct, "#.###") + "% ($" + str.tostring(currentSlDist, "#.#") + ")", text_color=color.orange, text_size=size.small)
+
+    table.cell(panel, 0, 5, "Safe Max Lev", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 5, "<= " + str.tostring(safeMaxLev) + "x (Liq " + str.tostring(approxLiqPct, "#.###") + "%)", text_color=liqBeforeSl ? color.red : color.lime, text_size=size.small)
+
+    table.cell(panel, 0, 6, "Liq Check", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 6, liqBeforeSl ? "LIQ BEFORE SL!" : "SL SAFE", text_color=color.white, bgcolor=liqBeforeSl ? color.new(color.red, 10) : color.new(color.green, 20), text_size=size.small)
+
+    table.cell(panel, 0, 7, "ADX (14)", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 7, str.tostring(adxVal, "#.#") + (adxOk ? " (TREND)" : " (CHOP)"), text_color=adxOk ? color.lime : color.gray, text_size=size.small)
+
+    table.cell(panel, 0, 8, "Est. Fees", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 8, "$" + str.tostring(estFeeUsd, "#.##"), text_color=estFeeUsd >= riskUsd * 0.35 ? color.red : color.yellow, text_size=size.small)
+
+    table.cell(panel, 0, 9, "Net TP Profit", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 9, "$" + str.tostring(netProfitUsd, "#.##") + " (1:" + str.tostring(rrRatio, "#.#") + ")", text_color=netProfitUsd > 0 ? color.lime : color.red, text_size=size.small)
+
+    table.cell(panel, 0, 10, "Active State", text_color=color.silver, text_size=size.small)
+    stateStr = strategy.position_size > 0 ? (beMoved ? "LONG (BE)" : "IN LONG") : strategy.position_size < 0 ? (beMoved ? "SHORT (BE)" : "IN SHORT") : "NO TRADE"
+    stateCol = beMoved ? color.aqua : strategy.position_size > 0 ? color.lime : strategy.position_size < 0 ? color.red : color.gray
+    table.cell(panel, 1, 10, stateStr, text_color=stateCol, text_size=size.small)
+
+    table.cell(panel, 0, 11, "Last Signal", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 11, activeDir, text_color=activeDir == "LONG" ? color.lime : activeDir == "SHORT" ? color.red : color.gray, text_size=size.small)

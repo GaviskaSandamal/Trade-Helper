@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <meta name="theme-color" content="#0b101b" />
+  <title>HL Open Pro — Live Signal Terminal</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+  <div id="toastContainer" class="toast-container"></div>
+
+  <!-- Top Navigation Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <img src="./icon.svg" alt="HL" class="brand-icon" />
+      <div>
+        <div class="brand-title">HL Open Pro</div>
+        <div class="ws-status"><span id="wsDot" class="dot dot-wait"></span><span id="wsText">Connecting...</span></div>
+      </div>
+    </div>
+
+    <div class="ticker-group">
+      <select id="symbolSelect" class="ctrl-select" aria-label="Symbol">
+        <option value="BTCUSDT">BTCUSDT</option>
+        <option value="ETHUSDT">ETHUSDT</option>
+        <option value="SOLUSDT">SOLUSDT</option>
+        <option value="BNBUSDT">BNBUSDT</option>
+      </select>
+      <select id="tfSelect" class="ctrl-select" aria-label="Timeframe">
+        <option value="1m">1m (HTF 5m)</option>
+        <option value="3m">3m (HTF 15m)</option>
+        <option value="5m" selected>5m (HTF 15m)</option>
+        <option value="15m">15m (HTF 1h)</option>
+      </select>
+      <div id="livePrice" class="live-price">$--.--</div>
+    </div>
+
+    <div class="actions">
+      <select id="refreshSelect" class="ctrl-select" aria-label="Auto Refresh">
+        <option value="5">🔄 Auto 5s</option>
+        <option value="10" selected>🔄 Auto 10s</option>
+        <option value="30">🔄 Auto 30s</option>
+        <option value="60">🔄 Auto 60s</option>
+        <option value="0">🔄 Auto OFF</option>
+      </select>
+      <button id="btnRefreshNow" class="btn" title="Refresh Now">↻ Sync</button>
+      <button id="btnSound" class="btn">🔊 Sound ON</button>
+      <button id="btnNotify" class="btn">🔔 Enable Alerts</button>
+      <button id="btnSettings" class="btn">⚙ Settings</button>
+      <button id="btnInstall" class="btn btn-primary" style="display:none;">📲 Install App</button>
+    </div>
+  </header>
+
+  <!-- Performance Metrics Strip -->
+  <section class="stats-strip">
+    <div class="stat-box">
+      <span class="stat-lbl">Win Rate</span>
+      <span id="statWinRate" class="stat-val">-</span>
+      <span id="statTrades" class="stat-sub">0W / 0L (0)</span>
+    </div>
+    <div class="stat-box">
+      <span class="stat-lbl">Profit Factor</span>
+      <span id="statPF" class="stat-val">-</span>
+      <span class="stat-sub">Last 500 Bars</span>
+    </div>
+    <div class="stat-box">
+      <span class="stat-lbl">Net PnL (0.01 Lot)</span>
+      <span id="statPnl" class="stat-val">$0.00</span>
+      <span class="stat-sub">Incl. 0.08% Fee</span>
+    </div>
+    <div class="stat-box">
+      <span class="stat-lbl">HTF Trend Bias</span>
+      <span id="statHtf" class="stat-val">-</span>
+      <span class="stat-sub">EMA 50 Filter</span>
+    </div>
+    <div class="stat-box stat-pos">
+      <span class="stat-lbl">Active Position</span>
+      <span id="posBadge" class="badge badge-flat">FLAT • SCANNING</span>
+      <span class="stat-sub">Entry: <b id="posEntry">-</b> | SL: <b id="posSL">-</b> | PnL: <b id="posLivePnl">-</b></span>
+    </div>
+  </section>
+
+  <!-- Main Workspace -->
+  <main class="main-grid">
+    <!-- Chart Column -->
+    <section class="chart-panel">
+      <div class="panel-header">
+        <span>Live Chart • EMA 21 / 50 • VWAP • G-OPEN & R-OPEN Levels</span>
+        <div class="legend">
+          <span class="leg"><i style="background:#f97316"></i>G-OPEN (SELL)</span>
+          <span class="leg"><i style="background:#06b6d4"></i>R-OPEN (BUY)</span>
+          <span class="leg"><i style="background:#38bdf8"></i>EMA 21</span>
+          <span class="leg"><i style="background:#f8fafc"></i>EMA 50</span>
+          <span class="leg"><i style="background:#facc15"></i>VWAP</span>
+        </div>
+      </div>
+      <div id="chart" class="chart-box"></div>
+    </section>
+
+    <!-- Right Sidebar: Setups + Signal Feed -->
+    <aside class="side-panel">
+      <!-- Armed SELL Card -->
+      <div class="card card-sell">
+        <div class="card-head">
+          <span class="card-title">SELL Setup (Last High)</span>
+          <span id="sellStatus" class="card-status">WAITING HIGH</span>
+        </div>
+        <div class="kv-row">
+          <div><small>Last High</small><strong id="sellHigh">-</strong></div>
+          <div><small>Lowest Green Open</small><strong id="sellBreak" class="txt-orange">-</strong></div>
+        </div>
+        <div id="sellChecklist" class="checklist"></div>
+      </div>
+
+      <!-- Armed BUY Card -->
+      <div class="card card-buy">
+        <div class="card-head">
+          <span class="card-title">BUY Setup (Low After High)</span>
+          <span id="buyStatus" class="card-status">WAITING LOW</span>
+        </div>
+        <div class="kv-row">
+          <div><small>Last Low</small><strong id="buyLow">-</strong></div>
+          <div><small>Highest Red Open</small><strong id="buyBreak" class="txt-aqua">-</strong></div>
+        </div>
+        <div id="buyChecklist" class="checklist"></div>
+      </div>
+
+      <!-- Live Signal Feed -->
+      <div class="card feed-card">
+        <div class="card-head">
+          <span class="card-title">Live Signal & SL Log</span>
+          <span class="card-status">Auto-Updates</span>
+        </div>
+        <div id="signalFeed" class="signal-feed">
+          <div class="empty-feed">Loading Binance candles...</div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>Strategy & Confirmation Settings</h3>
+        <button id="btnCloseModal" class="btn-icon">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="cfg-section">
+          <h4>Confirmations (8 Filters)</h4>
+          <div class="cfg-grid">
+            <label><input type="checkbox" id="cfg_useHtfTrend" /> 1. HTF Trend (EMA 50)</label>
+            <label><input type="checkbox" id="cfg_useRibbonConf" /> 2. EMA 21/50 Ribbon + Slope</label>
+            <label><input type="checkbox" id="cfg_useAdxConf" /> 3. ADX + DI Direction</label>
+            <label><input type="checkbox" id="cfg_useBodyConf" /> 4. Strong Candle Body</label>
+            <label><input type="checkbox" id="cfg_useVolConf" /> 5. Volume Surge</label>
+            <label><input type="checkbox" id="cfg_useRsiConf" /> 6. RSI Momentum Zone</label>
+            <label><input type="checkbox" id="cfg_useVwapConf" /> 7. VWAP Alignment</label>
+            <label><input type="checkbox" id="cfg_useAtrFilter" /> 8. ATR Quality Filter</label>
+          </div>
+        </div>
+
+        <div class="cfg-section">
+          <h4>Swing & Filter Thresholds</h4>
+          <div class="cfg-grid">
+            <label>Swing Left Bars <input type="number" id="cfg_swingLeft" min="1" max="20" /></label>
+            <label>Swing Right Bars <input type="number" id="cfg_swingRight" min="1" max="10" /></label>
+            <label>Min ADX <input type="number" id="cfg_adxMin" step="1" min="10" max="40" /></label>
+            <label>Min Body Ratio <input type="number" id="cfg_minBodyRatio" step="0.05" min="0.1" max="0.9" /></label>
+            <label>Volume Mult <input type="number" id="cfg_volMult" step="0.05" min="0.5" max="3" /></label>
+            <label><input type="checkbox" id="cfg_requireLowAfterHigh" /> BUY: Low After High Only</label>
+          </div>
+        </div>
+
+        <div class="cfg-section">
+          <h4>Trailing SL & Risk ($6 / 0.01 Lot)</h4>
+          <div class="cfg-grid">
+            <label>Lot Size (BTC) <input type="number" id="cfg_lotSize" step="0.001" min="0.001" /></label>
+            <label>Max Loss ($) <input type="number" id="cfg_maxLossUsd" step="0.5" min="1" /></label>
+            <label>If SL &gt; Max Loss
+              <select id="cfg_maxLossMode">
+                <option value="skip">Skip Trade</option>
+                <option value="cap">Cap SL at Max Loss</option>
+              </select>
+            </label>
+            <label>SL Buffer (ATR) <input type="number" id="cfg_slAtrBuf" step="0.05" min="0" max="2" /></label>
+            <label><input type="checkbox" id="cfg_useTrailSl" /> Auto Update SL on New Setup</label>
+            <label>SL Update Trigger
+              <select id="cfg_trailMode">
+                <option value="break">New Setup Break</option>
+                <option value="swing">Every New Swing</option>
+              </select>
+            </label>
+            <label><input type="checkbox" id="cfg_useAutoBe" /> Auto Profit-Lock (BE+)</label>
+            <label>BE Trigger (R) <input type="number" id="cfg_beTriggerR" step="0.1" min="0.5" /></label>
+            <label>BE Lock Offset (R) <input type="number" id="cfg_beLockR" step="0.05" min="0" /></label>
+            <label><input type="checkbox" id="cfg_useFixedTp" /> Also Use Fixed R:R TP</label>
+            <label>Fixed TP (R:R) <input type="number" id="cfg_rrRatio" step="0.25" min="0.5" /></label>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button id="btnResetSettings" class="btn">Reset Defaults</button>
+        <button id="btnSaveSettings" class="btn btn-primary">Save & Apply</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

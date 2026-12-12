@@ -1,0 +1,445 @@
+//@version=5
+strategy(
+     title               = "High-Low Origin Break Buy/Sell ($6 / 0.01 Lot)",
+     shorttitle          = "HL Origin B/S $6",
+     overlay             = true,
+     initial_capital     = 6,
+     default_qty_type    = strategy.fixed,
+     default_qty_value   = 0.01,
+     commission_type     = strategy.commission.percent,
+     commission_value    = 0.04,
+     margin_long         = 0,
+     margin_short        = 0,
+     pyramiding          = 0,
+     calc_on_every_tick  = false,
+     max_lines_count     = 500,
+     max_labels_count    = 500
+ )
+
+// ============================================================================
+// 1. INPUTS — PATTERN & STRUCTURE SETTINGS
+// ============================================================================
+grpStruct   = "High / Low Origin Structure Settings"
+swingLeft   = input.int(3,    "New High/Low Swing Left Bars",      minval=1, maxval=50,  group=grpStruct)
+swingRight  = input.int(2,    "New High/Low Swing Right Bars",     minval=1, maxval=20,  group=grpStruct, tooltip="3/2 catches more early setups; 5/3 gives fewer, larger swings.")
+lookbackLow = input.int(20,   "Lookback Bars for Prior Origin",    minval=3, maxval=200, group=grpStruct, tooltip="How many bars before the new swing to search for the origin candle.")
+breakMode   = input.string("Origin Body Edge (Min/Max Open-Close)", "Break Level Source", options=["Origin Body Edge (Min/Max Open-Close)", "Origin Candle Close", "Origin Candle Open", "Origin Candle Wick (Low/High)"], group=grpStruct, tooltip="SELL = Low origin candle eke yata thiyena Open/Close (Body Bottom). BUY = High origin candle eke uda thiyena Open/Close (Body Top).")
+maxWaitBars = input.int(40,   "Max Bars to Wait for Breakout",     minval=5, maxval=200, group=grpStruct, tooltip="Setup expires if price doesn't break out within this many bars.")
+enableSell  = input.bool(true,  "Enable SELL Signals (Downtrend)", group=grpStruct)
+enableBuy   = input.bool(true,  "Enable BUY Signals (Uptrend)",    group=grpStruct)
+
+// ============================================================================
+// 1B. INPUTS — TRADING CONFIRMATIONS (FILTER FAKEOUTS)
+// ============================================================================
+grpConf      = "Trading Confirmations (Higher Win Rate)"
+useBodyConf  = input.bool(true,  "1. Strong Breakout Candle Body",    group=grpConf, tooltip="Breakout candle body must be >= Min Body Ratio of candle range.")
+minBodyRatio = input.float(0.45, "   Min Candle Body Ratio (0-1)",    minval=0.1, maxval=0.9, step=0.05, group=grpConf)
+useVolConf   = input.bool(true,  "2. Volume Surge Confirmation",      group=grpConf, tooltip="Breakout candle volume must exceed 20-bar average volume.")
+volMult      = input.float(1.1,  "   Volume SMA Multiplier",          minval=0.5, step=0.1, group=grpConf)
+useRsiConf   = input.bool(true,  "3. RSI Momentum Confirmation",      group=grpConf, tooltip="SELL: RSI 25-50 falling | BUY: RSI 50-75 rising.")
+rsiLen       = input.int(14,     "   RSI Length",                     minval=2,   group=grpConf)
+useVwapConf  = input.bool(true,  "4. VWAP Alignment (SELL < VWAP < BUY)", group=grpConf)
+useAdxConf   = input.bool(true,  "5. ADX Trend Strength (Avoid Chop)", group=grpConf)
+adxLen       = input.int(14,     "   ADX Length",                     minval=5,   group=grpConf)
+adxMin       = input.float(18.0, "   Minimum ADX",                    minval=10.0, step=1.0, group=grpConf)
+useEmaConf   = input.bool(true,  "6. EMA Trend Filter",               group=grpConf, tooltip="SELL below EMA, BUY above EMA.")
+emaTrendLen  = input.int(50,     "   Trend EMA Length",               minval=10,  group=grpConf)
+
+// ============================================================================
+// 2. INPUTS — FIXED 0.01 LOT & $6 MAX LOSS SETTINGS
+// ============================================================================
+grpRisk     = "Lot Size & $6 Max Loss Settings"
+accBalance  = input.float(6.0,   "Account Balance (USD)",          minval=1.0,   step=0.5,   group=grpRisk)
+lotSize     = input.float(0.01,  "Fixed Lot Size (BTC)",           minval=0.001, step=0.001, group=grpRisk, tooltip="0.01 lot = 0.01 BTC. $6 max loss = $600 price move.")
+maxLossUsd  = input.float(6.0,   "Max Loss per Trade (USD)",       minval=0.5,   step=0.5,   group=grpRisk)
+maxLossMode = input.string("Cap SL at Max Loss", "If New High SL > Max Loss", options=["Cap SL at Max Loss", "Skip Trade"], group=grpRisk, tooltip="Cap SL = Limits SL to $600 away ($6 loss). Skip Trade = Skips setups where New High is > $600 away.")
+leverage    = input.int(1000,    "Leverage (x)",                   minval=1,     maxval=1000, group=grpRisk)
+rrRatio      = input.float(2.0,  "Take Profit Ratio (R:R)",        minval=0.5,   step=0.25,  group=grpRisk, tooltip="1.5 = More winning trades | 2.0 = Higher profit per win.")
+useAutoBe    = input.bool(true,  "Auto Move SL to Profit/BE",      group=grpRisk, tooltip="No partial close needed (works on 0.01 min lot). Moves full SL to Entry + Fees when trigger R is hit.")
+beTriggerR   = input.float(1.0,  "   Breakeven Trigger (R)",       minval=0.5,   step=0.1,   group=grpRisk)
+beLockR      = input.float(0.1,  "   Profit Lock Offset (R)",      minval=0.0,   step=0.05,  group=grpRisk, tooltip="0.1R locks a small guaranteed profit above fees when BE triggers.")
+slBufferPct = input.float(0.0,   "Extra SL Buffer Above High (%)", minval=0.0,   step=0.01,  group=grpRisk, tooltip="0.0 = Exact new highest point.")
+useTrailSl  = input.bool(true,   "Auto Adjust SL on New Setup",    group=grpRisk, tooltip="Trade ekak open thiyeddi aluth setup ekak awoth SL eka auto profit paththata adjust wenawa.")
+trailMode   = input.string("New Origin Break Setup", "SL Adjust Trigger", options=["New Origin Break Setup", "Every New Swing High/Low"], group=grpRisk, tooltip="New Origin Break Setup = Aluth setup eka break unama SL adjust wenawa. Every New Swing = Aluth High/Low confirm una gaman SL adjust wenawa.")
+feePct      = input.float(0.08,  "Est. Round-Trip Fee (%)",        minval=0.0,   step=0.01,  group=grpRisk)
+
+// ============================================================================
+// 3. DETECT NEW HIGH POINT & PRIOR LOWEST CANDLE (SELL SETUP)
+// ============================================================================
+ph = ta.pivothigh(high, swingLeft, swingRight)
+
+var bool  sellArmed       = false
+var float sellHighPrice   = na
+var int   sellHighBar     = na
+var float sellBreakLevel  = na
+var int   sellOriginBar   = na
+var int   sellArmedAtBar  = na
+var line  sellBreakLine   = na
+var line  sellHighLine    = na
+
+// When a new confirmed High Point forms
+if enableSell and not na(ph)
+    highBarIdx = bar_index - swingRight
+    // Search strictly BEFORE the new high bar for the lowest low candle
+    float minLow    = na
+    int   minOffset = na
+    maxBack = math.min(lookbackLow, bar_index - swingRight)
+
+    if maxBack >= 1
+        for k = 1 to maxBack
+            off = swingRight + k
+            if na(minLow) or low[off] < minLow
+                minLow    := low[off]
+                minOffset := off
+
+    if not na(minOffset)
+        originClose   = close[minOffset]
+        originOpen    = open[minOffset]
+        originLow     = low[minOffset]
+        originBodyLow = math.min(originOpen, originClose)
+        trigLevel     = breakMode == "Origin Body Edge (Min/Max Open-Close)" ? originBodyLow : breakMode == "Origin Candle Close" ? originClose : breakMode == "Origin Candle Open" ? originOpen : originLow
+
+        // Arm setup only if current price is still above the break level (hasn't already broken before confirmation)
+        // OR if it broke right on the confirmation bar, allow immediate check below
+        sellArmed      := true
+        sellHighPrice  := ph
+        sellHighBar    := highBarIdx
+        sellBreakLevel := trigLevel
+        sellOriginBar  := bar_index - minOffset
+        sellArmedAtBar := bar_index
+
+        // Draw visual markers for New High and Origin Low Candle
+        label.new(sellHighBar, sellHighPrice, "NEW HIGH", style=label.style_label_down, color=color.new(color.red, 30), textcolor=color.white, size=size.tiny)
+        label.new(sellOriginBar, low[minOffset], "LOW ORIGIN", style=label.style_label_up, color=color.new(color.orange, 25), textcolor=color.black, size=size.tiny)
+
+        // Draw Trigger Line (Origin Candle Start Point) & High SL Reference Line
+        sellBreakLine := line.new(sellOriginBar, sellBreakLevel, bar_index, sellBreakLevel, color=color.new(color.orange, 0), style=line.style_dashed, width=2)
+        sellHighLine  := line.new(sellHighBar, sellHighPrice, bar_index, sellHighPrice, color=color.new(color.red, 40), style=line.style_dotted, width=1)
+
+// While armed, extend lines & track if price makes an even higher wick before breakdown
+if sellArmed
+    if high > sellHighPrice
+        sellHighPrice := high
+        sellHighBar   := bar_index
+        if not na(sellHighLine)
+            line.set_y1(sellHighLine, sellHighPrice)
+            line.set_y2(sellHighLine, sellHighPrice)
+
+    if not na(sellBreakLine)
+        line.set_x2(sellBreakLine, bar_index)
+    if not na(sellHighLine)
+        line.set_x2(sellHighLine, bar_index)
+
+    // Expire setup if too many bars pass without breakdown
+    if bar_index - sellArmedAtBar > maxWaitBars
+        sellArmed := false
+
+// ============================================================================
+// 4. DETECT NEW LOW POINT & PRIOR HIGHEST CANDLE (UPTREND BUY SETUP)
+// ============================================================================
+pl = ta.pivotlow(low, swingLeft, swingRight)
+
+var bool  buyArmed       = false
+var float buyLowPrice    = na
+var int   buyLowBar      = na
+var float buyBreakLevel  = na
+var int   buyOriginBar   = na
+var int   buyArmedAtBar  = na
+var line  buyBreakLine   = na
+var line  buyLowLine     = na
+
+// When a new confirmed Low Point forms
+if enableBuy and not na(pl)
+    lowBarIdx = bar_index - swingRight
+    // Search strictly BEFORE the new low bar for the highest high candle
+    float maxHigh   = na
+    int   maxOffset = na
+    maxBack = math.min(lookbackLow, bar_index - swingRight)
+
+    if maxBack >= 1
+        for k = 1 to maxBack
+            off = swingRight + k
+            if na(maxHigh) or high[off] > maxHigh
+                maxHigh   := high[off]
+                maxOffset := off
+
+    if not na(maxOffset)
+        originClose    = close[maxOffset]
+        originOpen     = open[maxOffset]
+        originHigh     = high[maxOffset]
+        originBodyHigh = math.max(originOpen, originClose)
+        trigLevel      = breakMode == "Origin Body Edge (Min/Max Open-Close)" ? originBodyHigh : breakMode == "Origin Candle Close" ? originClose : breakMode == "Origin Candle Open" ? originOpen : originHigh
+
+        buyArmed      := true
+        buyLowPrice   := pl
+        buyLowBar     := lowBarIdx
+        buyBreakLevel := trigLevel
+        buyOriginBar  := bar_index - maxOffset
+        buyArmedAtBar := bar_index
+
+        // Draw visual markers for New Low and Origin High Candle
+        label.new(buyLowBar, buyLowPrice, "NEW LOW", style=label.style_label_up, color=color.new(color.green, 25), textcolor=color.white, size=size.tiny)
+        label.new(buyOriginBar, high[maxOffset], "HIGH ORIGIN", style=label.style_label_down, color=color.new(color.aqua, 25), textcolor=color.black, size=size.tiny)
+
+        // Draw Trigger Line (High Origin Body Top) & Low SL Reference Line
+        buyBreakLine := line.new(buyOriginBar, buyBreakLevel, bar_index, buyBreakLevel, color=color.new(color.aqua, 0), style=line.style_dashed, width=2)
+        buyLowLine   := line.new(buyLowBar, buyLowPrice, bar_index, buyLowPrice, color=color.new(color.lime, 40), style=line.style_dotted, width=1)
+
+// While armed, extend lines & track if price makes an even lower wick before breakout
+if buyArmed
+    if low < buyLowPrice
+        buyLowPrice := low
+        buyLowBar   := bar_index
+        if not na(buyLowLine)
+            line.set_y1(buyLowLine, buyLowPrice)
+            line.set_y2(buyLowLine, buyLowPrice)
+
+    if not na(buyBreakLine)
+        line.set_x2(buyBreakLine, bar_index)
+    if not na(buyLowLine)
+        line.set_x2(buyLowLine, bar_index)
+
+    if bar_index - buyArmedAtBar > maxWaitBars
+        buyArmed := false
+
+// ============================================================================
+// 5. CONFIRMATION INDICATORS & ENTRY EXECUTION (0.01 LOT / $6 MAX LOSS)
+// ============================================================================
+emaTrend       = ta.ema(close, emaTrendLen)
+vwapVal        = ta.vwap(hlc3)
+rsiVal         = ta.rsi(close, rsiLen)
+volSma         = ta.sma(volume, 20)
+[_, _, adxVal] = ta.dmi(adxLen, adxLen)
+
+plot(useEmaConf  ? emaTrend : na, "Trend EMA", color=color.new(color.white, 45),  linewidth=2)
+plot(useVwapConf ? vwapVal  : na, "VWAP",      color=color.new(color.yellow, 35), linewidth=1, style=plot.style_circles)
+
+// Individual Confirmation Checks
+cRange       = high - low
+bodyRatio    = cRange > 0 ? (math.abs(close - open) / cRange) : 0.0
+volOk        = not useVolConf  or (volume > volSma * volMult)
+adxOk        = not useAdxConf  or (adxVal >= adxMin)
+
+sellBodyOk   = not useBodyConf or (close < open and bodyRatio >= minBodyRatio)
+buyBodyOk    = not useBodyConf or (close > open and bodyRatio >= minBodyRatio)
+
+sellRsiOk    = not useRsiConf  or (rsiVal > 25 and rsiVal < 50 and rsiVal < rsiVal[1])
+buyRsiOk     = not useRsiConf  or (rsiVal > 50 and rsiVal < 75 and rsiVal > rsiVal[1])
+
+sellVwapOk   = not useVwapConf or (close < vwapVal)
+buyVwapOk    = not useVwapConf or (close > vwapVal)
+
+sellEmaOk    = not useEmaConf  or (close < emaTrend)
+buyEmaOk     = not useEmaConf  or (close > emaTrend)
+
+sellConfOk   = sellBodyOk and volOk and sellRsiOk and sellVwapOk and adxOk and sellEmaOk
+buyConfOk    = buyBodyOk  and volOk and buyRsiOk  and buyVwapOk  and adxOk and buyEmaOk
+
+var float activeEntry  = na
+var float activeSL     = na
+var float activeSlDist = na
+var float activeTP     = na
+var bool  beHit        = false
+var bool  slAdjusted   = false
+var string lastSig     = "WAIT"
+
+estRoundFee = lotSize * close * (feePct / 100.0)
+maxSlMove   = math.max(10.0, (maxLossUsd - estRoundFee) / lotSize)  // Fees ekath ekka total loss <= $6.00 on 0.01 BTC
+
+// SELL TRIGGER: Candle breaks below Low Origin Body Bottom, CLOSES below it + Confirmations Pass
+rawSellSl      = sellArmed ? sellHighPrice * (1.0 + slBufferPct / 100.0) : na
+rawSellDist    = not na(rawSellSl) ? (rawSellSl - close) : na
+sellWithinMax  = maxLossMode == "Cap SL at Max Loss" or (not na(rawSellDist) and rawSellDist <= maxSlMove)
+sellTrigger    = enableSell and sellArmed and sellConfOk and strategy.position_size == 0 and close < sellBreakLevel and sellHighPrice > close and sellWithinMax
+
+// BUY TRIGGER: Candle breaks above High Origin Body Top, CLOSES above it + Confirmations Pass
+rawBuySl       = buyArmed ? buyLowPrice * (1.0 - slBufferPct / 100.0) : na
+rawBuyDist     = not na(rawBuySl) ? (close - rawBuySl) : na
+buyWithinMax   = maxLossMode == "Cap SL at Max Loss" or (not na(rawBuyDist) and rawBuyDist <= maxSlMove)
+buyTrigger     = enableBuy and buyArmed and buyConfOk and strategy.position_size == 0 and close > buyBreakLevel and buyLowPrice < close and buyWithinMax
+
+if sellTrigger
+    entryPrice  = close
+    slPrice     = math.min(rawSellSl, entryPrice + maxSlMove)
+    slDist      = slPrice - entryPrice
+    tpPrice     = entryPrice - (slDist * rrRatio)
+    actualRisk  = slDist * lotSize
+
+    activeEntry  := entryPrice
+    activeSL     := slPrice
+    activeSlDist := slDist
+    activeTP     := tpPrice
+    beHit        := false
+    slAdjusted   := false
+    lastSig      := "SELL"
+    sellArmed    := false
+
+    msgSell = "SELL SIGNAL (0.01 Lot) | Entry: " + str.tostring(entryPrice, "#.##") +
+              " | SL: " + str.tostring(slPrice, "#.##") +
+              " | TP: " + str.tostring(tpPrice, "#.##") +
+              " | Risk: $" + str.tostring(actualRisk, "#.##")
+
+    strategy.entry("SELL", strategy.short, qty=lotSize, alert_message=msgSell)
+    strategy.exit("SELL EXIT", from_entry="SELL", stop=slPrice, limit=tpPrice)
+    alert(msgSell, alert.freq_once_per_bar_close)
+
+if buyTrigger
+    entryPrice  = close
+    slPrice     = math.max(rawBuySl, entryPrice - maxSlMove)
+    slDist      = entryPrice - slPrice
+    tpPrice     = entryPrice + (slDist * rrRatio)
+    actualRisk  = slDist * lotSize
+
+    activeEntry  := entryPrice
+    activeSL     := slPrice
+    activeSlDist := slDist
+    activeTP     := tpPrice
+    beHit        := false
+    slAdjusted   := false
+    lastSig      := "BUY"
+    buyArmed     := false
+
+    msgBuy = "BUY SIGNAL (0.01 Lot) | Entry: " + str.tostring(entryPrice, "#.##") +
+             " | SL: " + str.tostring(slPrice, "#.##") +
+             " | TP: " + str.tostring(tpPrice, "#.##") +
+             " | Risk: $" + str.tostring(actualRisk, "#.##")
+
+    strategy.entry("BUY", strategy.long, qty=lotSize, alert_message=msgBuy)
+    strategy.exit("BUY EXIT", from_entry="BUY", stop=slPrice, limit=tpPrice)
+    alert(msgBuy, alert.freq_once_per_bar_close)
+
+// AUTO BREAKEVEN / PROFIT LOCK + AUTO ADJUST SL ON NEW SETUP (100% SINGLE EXIT)
+feeBuf = (feePct / 100.0) + 0.0001
+
+if strategy.position_size < 0 and not na(activeSL)
+    if useAutoBe and not beHit and not na(activeSlDist) and low <= activeEntry - (activeSlDist * beTriggerR)
+        beHit := true
+        beSl   = activeEntry * (1.0 - feeBuf) - (activeSlDist * beLockR)
+        if beSl < activeSL
+            activeSL   := beSl
+            slAdjusted := true
+            label.new(bar_index, activeSL, "SL -> BE+", style=label.style_label_down, color=color.new(color.lime, 15), textcolor=color.black, size=size.tiny)
+            alert("SELL PROFIT LOCKED -> MOVE SL TO: " + str.tostring(activeSL, "#.##"), alert.freq_once_per_bar_close)
+
+    if useTrailSl
+        float candSellSl = na
+        if trailMode == "New Origin Break Setup" and sellArmed and close < sellBreakLevel
+            candSellSl := sellHighPrice * (1.0 + slBufferPct / 100.0)
+            sellArmed  := false
+        else if trailMode == "Every New Swing High/Low" and not na(ph)
+            candSellSl := ph * (1.0 + slBufferPct / 100.0)
+
+        // Only trail SL downward (tighter / locking profit), never widen SL
+        if not na(candSellSl) and candSellSl < activeSL and candSellSl > close
+            activeSL   := candSellSl
+            slAdjusted := true
+            label.new(bar_index, activeSL, "SL ADJ", style=label.style_label_down, color=color.new(color.aqua, 10), textcolor=color.black, size=size.tiny)
+            alert("SELL SL ADJUSTED -> " + str.tostring(activeSL, "#.##"), alert.freq_once_per_bar_close)
+
+    strategy.exit("SELL EXIT", from_entry="SELL", stop=activeSL, limit=activeTP)
+
+if strategy.position_size > 0 and not na(activeSL)
+    if useAutoBe and not beHit and not na(activeSlDist) and high >= activeEntry + (activeSlDist * beTriggerR)
+        beHit := true
+        beSl   = activeEntry * (1.0 + feeBuf) + (activeSlDist * beLockR)
+        if beSl > activeSL
+            activeSL   := beSl
+            slAdjusted := true
+            label.new(bar_index, activeSL, "SL -> BE+", style=label.style_label_up, color=color.new(color.lime, 15), textcolor=color.black, size=size.tiny)
+            alert("BUY PROFIT LOCKED -> MOVE SL TO: " + str.tostring(activeSL, "#.##"), alert.freq_once_per_bar_close)
+
+    if useTrailSl
+        float candBuySl = na
+        if trailMode == "New Origin Break Setup" and buyArmed and close > buyBreakLevel
+            candBuySl := buyLowPrice * (1.0 - slBufferPct / 100.0)
+            buyArmed  := false
+        else if trailMode == "Every New Swing High/Low" and not na(pl)
+            candBuySl := pl * (1.0 - slBufferPct / 100.0)
+
+        // Only trail SL upward (tighter / locking profit), never widen SL
+        if not na(candBuySl) and candBuySl > activeSL and candBuySl < close
+            activeSL   := candBuySl
+            slAdjusted := true
+            label.new(bar_index, activeSL, "SL ADJ", style=label.style_label_up, color=color.new(color.aqua, 10), textcolor=color.black, size=size.tiny)
+            alert("BUY SL ADJUSTED -> " + str.tostring(activeSL, "#.##"), alert.freq_once_per_bar_close)
+
+    strategy.exit("BUY EXIT", from_entry="BUY", stop=activeSL, limit=activeTP)
+
+if strategy.position_size == 0 and not sellTrigger and not buyTrigger
+    activeEntry  := na
+    activeSL     := na
+    activeSlDist := na
+    activeTP     := na
+    beHit        := false
+    slAdjusted   := false
+
+// ============================================================================
+// 6. VISUAL SIGNALS & SL/TP ZONES
+// ============================================================================
+plotshape(sellTrigger, title="Sell Signal", text="SELL", style=shape.labeldown, location=location.abovebar, color=color.new(color.red, 0),  textcolor=color.white, size=size.small)
+plotshape(buyTrigger,  title="Buy Signal",  text="BUY",  style=shape.labelup,   location=location.belowbar, color=color.new(color.lime, 0), textcolor=color.black, size=size.small)
+
+pEntry = plot(strategy.position_size != 0 ? activeEntry : na, "Entry", color=color.new(color.gray, 20), style=plot.style_linebr, linewidth=1)
+pSL    = plot(strategy.position_size != 0 ? activeSL    : na, "SL",    color=slAdjusted ? color.new(color.aqua, 0) : color.new(color.red, 0), style=plot.style_linebr, linewidth=2)
+pTP    = plot(strategy.position_size != 0 ? activeTP    : na, "TP",    color=color.new(color.lime, 0),  style=plot.style_linebr, linewidth=2)
+
+fill(pEntry, pSL, color=slAdjusted ? color.new(color.aqua, 88) : color.new(color.red, 85), title="Risk Zone")
+fill(pEntry, pTP, color=color.new(color.lime, 85), title="Reward Zone")
+
+// ============================================================================
+// 7. ON-CHART STATUS & RISK PANEL (BUY & SELL + CONFIRMATIONS)
+// ============================================================================
+var table panel = table.new(position.top_right, 2, 13, bgcolor=color.new(#12161f, 10), border_color=color.new(color.gray, 60), border_width=1)
+
+if barstate.islast
+    sellRawDist = sellArmed and sellHighPrice > close ? (sellHighPrice - close) : na
+    buyRawDist  = buyArmed  and buyLowPrice   < close ? (close - buyLowPrice)   : na
+    estNotional = lotSize * close
+    estMargin   = estNotional / leverage
+    estFee      = estNotional * (feePct / 100.0)
+
+    sellScore   = (sellBodyOk ? 1 : 0) + (volOk ? 1 : 0) + (sellRsiOk ? 1 : 0) + (sellVwapOk ? 1 : 0) + (adxOk ? 1 : 0) + (sellEmaOk ? 1 : 0)
+    buyScore    = (buyBodyOk  ? 1 : 0) + (volOk ? 1 : 0) + (buyRsiOk  ? 1 : 0) + (buyVwapOk  ? 1 : 0) + (adxOk ? 1 : 0) + (buyEmaOk  ? 1 : 0)
+
+    table.cell(panel, 0, 0, "HL Origin Pro (0.01 Lot)", text_color=color.white, bgcolor=color.new(#1e293b, 0), text_size=size.small)
+    table.cell(panel, 1, 0, str.tostring(lotSize, "#.###") + " BTC | $" + str.tostring(accBalance, "#.##"), text_color=color.aqua, bgcolor=color.new(#1e293b, 0), text_size=size.small)
+
+    table.cell(panel, 0, 1, "SELL Setup", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 1, sellArmed ? "ARMED (" + str.tostring(sellScore) + "/6 Conf)" : "SCANNING", text_color=sellArmed ? (sellScore == 6 ? color.red : color.orange) : color.gray, text_size=size.small)
+
+    table.cell(panel, 0, 2, "SELL SL / Break", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 2, sellArmed ? str.tostring(sellHighPrice, "#.#") + " / " + str.tostring(sellBreakLevel, "#.#") : "-", text_color=color.red, text_size=size.small)
+
+    table.cell(panel, 0, 3, "BUY Setup", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 3, buyArmed ? "ARMED (" + str.tostring(buyScore) + "/6 Conf)" : "SCANNING", text_color=buyArmed ? (buyScore == 6 ? color.lime : color.aqua) : color.gray, text_size=size.small)
+
+    table.cell(panel, 0, 4, "BUY SL / Break", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 4, buyArmed ? str.tostring(buyLowPrice, "#.#") + " / " + str.tostring(buyBreakLevel, "#.#") : "-", text_color=color.lime, text_size=size.small)
+
+    table.cell(panel, 0, 5, "ADX / RSI", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 5, str.tostring(adxVal, "#.#") + (adxOk ? " TREND" : " CHOP") + " | RSI " + str.tostring(rsiVal, "#.#"), text_color=adxOk ? color.lime : color.gray, text_size=size.small)
+
+    table.cell(panel, 0, 6, "Max SL Move", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 6, "$" + str.tostring(maxSlMove, "#") + " (Max $" + str.tostring(maxLossUsd, "#.##") + ")", text_color=color.white, text_size=size.small)
+
+    table.cell(panel, 0, 7, "Est. SELL Risk", text_color=color.silver, text_size=size.small)
+    sellEstLoss = not na(sellRawDist) ? math.min(sellRawDist, maxSlMove) * lotSize : na
+    table.cell(panel, 1, 7, not na(sellEstLoss) ? "$" + str.tostring(sellEstLoss, "#.##") : "-", text_color=color.orange, text_size=size.small)
+
+    table.cell(panel, 0, 8, "Est. BUY Risk", text_color=color.silver, text_size=size.small)
+    buyEstLoss = not na(buyRawDist) ? math.min(buyRawDist, maxSlMove) * lotSize : na
+    table.cell(panel, 1, 8, not na(buyEstLoss) ? "$" + str.tostring(buyEstLoss, "#.##") : "-", text_color=color.aqua, text_size=size.small)
+
+    table.cell(panel, 0, 9, "Notional / Margin", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 9, "$" + str.tostring(estNotional, "#.#") + " / $" + str.tostring(estMargin, "#.##"), text_color=color.white, text_size=size.small)
+
+    table.cell(panel, 0, 10, "Est. Fee / R:R", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 10, "$" + str.tostring(estFee, "#.##") + " | 1:" + str.tostring(rrRatio, "#.#"), text_color=color.yellow, text_size=size.small)
+
+    table.cell(panel, 0, 11, "Position", text_color=color.silver, text_size=size.small)
+    posTxt = strategy.position_size < 0 ? (slAdjusted ? "IN SELL (SL ADJ)" : "IN SELL") : strategy.position_size > 0 ? (slAdjusted ? "IN BUY (SL ADJ)" : "IN BUY") : "FLAT"
+    posCol = slAdjusted ? color.aqua : strategy.position_size < 0 ? color.red : strategy.position_size > 0 ? color.lime : color.gray
+    table.cell(panel, 1, 11, posTxt, text_color=posCol, text_size=size.small)
+
+    table.cell(panel, 0, 12, "Last Signal", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 12, lastSig, text_color=lastSig == "SELL" ? color.red : lastSig == "BUY" ? color.lime : color.gray, text_size=size.small)

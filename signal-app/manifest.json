@@ -1,0 +1,17 @@
+{
+  "name": "HL Open Pro — Live Signal Terminal",
+  "short_name": "HL Open Pro",
+  "description": "Live BTCUSDT 5m + 15m HTF High/Low Candle Open Break Signal App with Sound & Push Alerts",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#070b14",
+  "theme_color": "#0b101b",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

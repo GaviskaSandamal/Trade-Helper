@@ -1,0 +1,375 @@
+//@version=5
+strategy(
+     title               = "BTC Origin Break & Collapse Exit ($6 / 0.01 Lot)",
+     shorttitle          = "Origin Collapse",
+     overlay             = true,
+     initial_capital     = 6,
+     default_qty_type    = strategy.fixed,
+     default_qty_value   = 0.01,
+     commission_type     = strategy.commission.percent,
+     commission_value    = 0.04,
+     margin_long         = 0,
+     margin_short        = 0,
+     pyramiding          = 0,
+     calc_on_every_tick  = false,
+     max_lines_count     = 500,
+     max_labels_count    = 500
+ )
+
+// ============================================================================
+// 1. INPUTS — HIGH / LOW ORIGIN BREAK SETTINGS
+// ============================================================================
+grpStruct     = "High / Low Origin Structure Settings"
+swingLeft     = input.int(3,    "Swing High/Low Left Bars",          minval=1, maxval=50,  group=grpStruct)
+swingRight    = input.int(2,    "Swing High/Low Right Bars",         minval=1, maxval=20,  group=grpStruct)
+lookbackBars  = input.int(20,   "Lookback Bars for Origin Candle",   minval=3, maxval=200, group=grpStruct)
+breakMode     = input.string("Origin Body Edge (Min/Max Open-Close)", "Break Level Source", options=["Origin Body Edge (Min/Max Open-Close)", "Origin Candle Close", "Origin Candle Open", "Origin Candle Wick (Low/High)"], group=grpStruct)
+maxWaitBars   = input.int(40,   "Max Bars to Wait for Break",        minval=5, maxval=200, group=grpStruct)
+
+// ============================================================================
+// 2. INPUTS — COLLAPSE / STOP EXIT SETTINGS
+// ============================================================================
+grpCollapse       = "Collapse Stop Settings"
+stopOnOppBreak    = input.bool(true,  "Stop Trade on Opposite Setup Break", group=grpCollapse, tooltip="DOWN trade eka open thiyeddi UP setup eka break unoth (ho UP eke DOWN break unoth) trade eka auto STOP wenawa.")
+stopOnZoneOverlap = input.bool(true,  "Stop Trade if High & Low Levels Collapse/Overlap", group=grpCollapse, tooltip="DOWN break level eka saha UP break level eka ekata cross/collapse unoth trade eka STOP wenawa.")
+reverseOnCollapse = input.bool(false, "Auto Flip to Opposite Trade on Stop", group=grpCollapse, tooltip="OFF = Trade eka STOP witharak wenawa. ON = Stop wela anith paththata enter wenawa.")
+
+// ============================================================================
+// 3. INPUTS — 0.01 LOT, $6 MAX LOSS & OPTIONAL TP
+// ============================================================================
+grpRisk       = "0.01 Lot & $6 Max Loss Settings"
+accBalance    = input.float(6.0,   "Account Balance (USD)",          minval=1.0,   step=0.5,   group=grpRisk)
+lotSize       = input.float(0.01,  "Fixed Lot Size (BTC)",           minval=0.001, step=0.001, group=grpRisk)
+maxLossUsd    = input.float(6.0,   "Max Loss per Trade (USD)",       minval=0.5,   step=0.5,   group=grpRisk)
+maxLossMode   = input.string("Cap SL at Max Loss", "If Swing SL > Max Loss", options=["Cap SL at Max Loss", "Skip Trade"], group=grpRisk)
+slBufferPct   = input.float(0.0,   "Extra SL Buffer (%)",            minval=0.0,   step=0.01,  group=grpRisk)
+useFixedTp    = input.bool(false,  "Also Use Fixed R:R TP (Optional)", group=grpRisk, tooltip="OFF = Trade runs until Collapse Stop or SL. ON = Also closes at fixed R:R TP.")
+rrRatio       = input.float(2.0,   "   Fixed TP Ratio (R:R)",        minval=0.5,   step=0.25,  group=grpRisk)
+useTrailSl    = input.bool(true,   "Auto Adjust SL on Same-Side New Setup", group=grpRisk)
+leverage      = input.int(1000,    "Leverage (x)",                   minval=1,     maxval=1000, group=grpRisk)
+feePct        = input.float(0.08,  "Est. Round-Trip Fee (%)",        minval=0.0,   step=0.01,  group=grpRisk)
+
+// ============================================================================
+// 4. INPUTS — OPTIONAL CONFIRMATIONS
+// ============================================================================
+grpConf       = "Confirmations (Filter Fakeouts)"
+useBodyConf   = input.bool(true,  "Strong Breakout Candle Body (>=40%)", group=grpConf)
+minBodyRatio  = input.float(0.40, "   Min Body Ratio (0-1)",         minval=0.1, maxval=0.9, step=0.05, group=grpConf)
+useVolConf    = input.bool(true,  "Volume Above Average",            group=grpConf)
+volMult       = input.float(1.0,  "   Volume SMA Multiplier",        minval=0.5, step=0.1, group=grpConf)
+useAdxConf    = input.bool(true,  "ADX Trend Filter (Avoid Chop)",   group=grpConf)
+adxMin        = input.float(16.0, "   Minimum ADX",                  minval=10.0, step=1.0, group=grpConf)
+
+// ============================================================================
+// 5. DETECT HIGH SETUP (FOR DOWN / SELL) & LOW SETUP (FOR UP / BUY)
+// ============================================================================
+ph = ta.pivothigh(high, swingLeft, swingRight)
+pl = ta.pivotlow(low,  swingLeft, swingRight)
+
+var bool  downArmed      = false
+var float downHighPrice  = na
+var int   downHighBar    = na
+var float downBreakLevel = na
+var int   downOriginBar  = na
+var int   downArmedAt    = na
+var line  downBreakLine  = na
+var line  downHighLine   = na
+
+var bool  upArmed        = false
+var float upLowPrice     = na
+var int   upLowBar       = na
+var float upBreakLevel   = na
+var int   upOriginBar    = na
+var int   upArmedAt      = na
+var line  upBreakLine    = na
+var line  upLowLine      = na
+
+// --- NEW HIGH -> PRIOR LOW ORIGIN (DOWN / SELL SETUP) ---
+if not na(ph)
+    highBarIdx = bar_index - swingRight
+    float minLow    = na
+    int   minOffset = na
+    maxBack = math.min(lookbackBars, bar_index - swingRight)
+    if maxBack >= 1
+        for k = 1 to maxBack
+            off = swingRight + k
+            if na(minLow) or low[off] < minLow
+                minLow    := low[off]
+                minOffset := off
+    if not na(minOffset)
+        oC = close[minOffset]
+        oO = open[minOffset]
+        oL = low[minOffset]
+        oBody = math.min(oO, oC)
+        lvl = breakMode == "Origin Body Edge (Min/Max Open-Close)" ? oBody : breakMode == "Origin Candle Close" ? oC : breakMode == "Origin Candle Open" ? oO : oL
+
+        downArmed      := true
+        downHighPrice  := ph
+        downHighBar    := highBarIdx
+        downBreakLevel := lvl
+        downOriginBar  := bar_index - minOffset
+        downArmedAt    := bar_index
+
+        label.new(downHighBar, downHighPrice, "HIGH", style=label.style_label_down, color=color.new(color.red, 35), textcolor=color.white, size=size.tiny)
+        downBreakLine := line.new(downOriginBar, downBreakLevel, bar_index, downBreakLevel, color=color.new(color.orange, 0), style=line.style_dashed, width=2)
+        downHighLine  := line.new(downHighBar, downHighPrice, bar_index, downHighPrice, color=color.new(color.red, 45), style=line.style_dotted, width=1)
+
+if downArmed
+    if high > downHighPrice
+        downHighPrice := high
+        downHighBar   := bar_index
+        if not na(downHighLine)
+            line.set_y1(downHighLine, downHighPrice)
+            line.set_y2(downHighLine, downHighPrice)
+    if not na(downBreakLine)
+        line.set_x2(downBreakLine, bar_index)
+    if not na(downHighLine)
+        line.set_x2(downHighLine, bar_index)
+    if bar_index - downArmedAt > maxWaitBars
+        downArmed := false
+
+// --- NEW LOW -> PRIOR HIGH ORIGIN (UP / BUY SETUP) ---
+if not na(pl)
+    lowBarIdx = bar_index - swingRight
+    float maxHigh   = na
+    int   maxOffset = na
+    maxBack = math.min(lookbackBars, bar_index - swingRight)
+    if maxBack >= 1
+        for k = 1 to maxBack
+            off = swingRight + k
+            if na(maxHigh) or high[off] > maxHigh
+                maxHigh   := high[off]
+                maxOffset := off
+    if not na(maxOffset)
+        oC = close[maxOffset]
+        oO = open[maxOffset]
+        oH = high[maxOffset]
+        oBody = math.max(oO, oC)
+        lvl = breakMode == "Origin Body Edge (Min/Max Open-Close)" ? oBody : breakMode == "Origin Candle Close" ? oC : breakMode == "Origin Candle Open" ? oO : oH
+
+        upArmed      := true
+        upLowPrice   := pl
+        upLowBar     := lowBarIdx
+        upBreakLevel := lvl
+        upOriginBar  := bar_index - maxOffset
+        upArmedAt    := bar_index
+
+        label.new(upLowBar, upLowPrice, "LOW", style=label.style_label_up, color=color.new(color.green, 30), textcolor=color.white, size=size.tiny)
+        upBreakLine := line.new(upOriginBar, upBreakLevel, bar_index, upBreakLevel, color=color.new(color.aqua, 0), style=line.style_dashed, width=2)
+        upLowLine   := line.new(upLowBar, upLowPrice, bar_index, upLowPrice, color=color.new(color.lime, 45), style=line.style_dotted, width=1)
+
+if upArmed
+    if low < upLowPrice
+        upLowPrice := low
+        upLowBar   := bar_index
+        if not na(upLowLine)
+            line.set_y1(upLowLine, upLowPrice)
+            line.set_y2(upLowLine, upLowPrice)
+    if not na(upBreakLine)
+        line.set_x2(upBreakLine, bar_index)
+    if not na(upLowLine)
+        line.set_x2(upLowLine, bar_index)
+    if bar_index - upArmedAt > maxWaitBars
+        upArmed := false
+
+// ============================================================================
+// 6. CONFIRMATIONS, COLLAPSE DETECTION & EXECUTION
+// ============================================================================
+volSma         = ta.sma(volume, 20)
+[_, _, adxVal] = ta.dmi(14, 14)
+
+cRange    = high - low
+bodyRatio = cRange > 0 ? (math.abs(close - open) / cRange) : 0.0
+volOk     = not useVolConf or (volume > volSma * volMult)
+adxOk     = not useAdxConf or (adxVal >= adxMin)
+
+downBodyOk = not useBodyConf or (close < open and bodyRatio >= minBodyRatio)
+upBodyOk   = not useBodyConf or (close > open and bodyRatio >= minBodyRatio)
+
+// Raw Break Events
+downBreakEvent = downArmed and close < downBreakLevel and downHighPrice > close
+upBreakEvent   = upArmed   and close > upBreakLevel   and upLowPrice    < close
+
+// Zone Collapse / Overlap Event (both high & low break levels cross into each other)
+zonesCollapsed = downArmed and upArmed and downBreakLevel >= upBreakLevel
+
+var float activeEntry = na
+var float activeSL    = na
+var float activeTP    = na
+var bool  slTrailed   = false
+var string lastEvent  = "WAIT"
+
+estRoundFee = lotSize * close * (feePct / 100.0)
+maxSlMove   = math.max(10.0, (maxLossUsd - estRoundFee) / lotSize)  // Fees ekath ekka total loss <= $6.00 on 0.01 BTC
+
+// --- STEP A: CHECK COLLAPSE STOP ON OPEN TRADE ---
+bool stoppedThisBar = false
+
+if strategy.position_size < 0
+    bool oppCollapse  = stopOnOppBreak and upBreakEvent
+    bool zoneCollapse = stopOnZoneOverlap and zonesCollapsed
+    if oppCollapse or zoneCollapse
+        reason = oppCollapse ? "UP BREAK STOP" : "ZONE COLLAPSE"
+        strategy.close("DOWN", comment=reason)
+        label.new(bar_index, low, "STOP (" + reason + ")", style=label.style_label_up, color=color.new(color.yellow, 0), textcolor=color.black, size=size.small)
+        alert("DOWN TRADE STOPPED (" + reason + ") @ " + str.tostring(close, "#.##"), alert.freq_once_per_bar_close)
+        activeEntry    := na
+        activeSL       := na
+        activeTP       := na
+        slTrailed      := false
+        lastEvent      := "STOPPED (" + reason + ")"
+        stoppedThisBar := true
+        if not reverseOnCollapse
+            upArmed := false
+            if zoneCollapse
+                downArmed := false
+
+if strategy.position_size > 0
+    bool oppCollapse  = stopOnOppBreak and downBreakEvent
+    bool zoneCollapse = stopOnZoneOverlap and zonesCollapsed
+    if oppCollapse or zoneCollapse
+        reason = oppCollapse ? "DOWN BREAK STOP" : "ZONE COLLAPSE"
+        strategy.close("UP", comment=reason)
+        label.new(bar_index, high, "STOP (" + reason + ")", style=label.style_label_down, color=color.new(color.yellow, 0), textcolor=color.black, size=size.small)
+        alert("UP TRADE STOPPED (" + reason + ") @ " + str.tostring(close, "#.##"), alert.freq_once_per_bar_close)
+        activeEntry    := na
+        activeSL       := na
+        activeTP       := na
+        slTrailed      := false
+        lastEvent      := "STOPPED (" + reason + ")"
+        stoppedThisBar := true
+        if not reverseOnCollapse
+            downArmed := false
+            if zoneCollapse
+                upArmed := false
+
+// --- STEP B: TRAIL SL ON SAME-SIDE NEW SETUP WHILE TRADE IS OPEN ---
+if strategy.position_size < 0 and not stoppedThisBar and not na(activeSL)
+    if useTrailSl and downBreakEvent
+        candSl = downHighPrice * (1.0 + slBufferPct / 100.0)
+        downArmed := false
+        if candSl < activeSL and candSl > close
+            activeSL  := candSl
+            slTrailed := true
+            label.new(bar_index, activeSL, "SL ADJ", style=label.style_label_down, color=color.new(color.aqua, 10), textcolor=color.black, size=size.tiny)
+            alert("DOWN SL ADJUSTED -> " + str.tostring(activeSL, "#.##"), alert.freq_once_per_bar_close)
+    strategy.exit("DOWN EXIT", from_entry="DOWN", stop=activeSL, limit=useFixedTp ? activeTP : na)
+
+if strategy.position_size > 0 and not stoppedThisBar and not na(activeSL)
+    if useTrailSl and upBreakEvent
+        candSl = upLowPrice * (1.0 - slBufferPct / 100.0)
+        upArmed := false
+        if candSl > activeSL and candSl < close
+            activeSL  := candSl
+            slTrailed := true
+            label.new(bar_index, activeSL, "SL ADJ", style=label.style_label_up, color=color.new(color.aqua, 10), textcolor=color.black, size=size.tiny)
+            alert("UP SL ADJUSTED -> " + str.tostring(activeSL, "#.##"), alert.freq_once_per_bar_close)
+    strategy.exit("UP EXIT", from_entry="UP", stop=activeSL, limit=useFixedTp ? activeTP : na)
+
+// --- STEP C: NEW ENTRIES (ONLY WHEN FLAT & NOT COLLAPSED) ---
+canEnter = (strategy.position_size == 0 or (stoppedThisBar and reverseOnCollapse)) and not (stopOnZoneOverlap and zonesCollapsed)
+
+rawDownSl   = downArmed ? downHighPrice * (1.0 + slBufferPct / 100.0) : na
+downSlOk    = maxLossMode == "Cap SL at Max Loss" or (not na(rawDownSl) and (rawDownSl - close) <= maxSlMove)
+downTrigger = canEnter and downBreakEvent and downBodyOk and volOk and adxOk and downSlOk
+
+rawUpSl     = upArmed ? upLowPrice * (1.0 - slBufferPct / 100.0) : na
+upSlOk      = maxLossMode == "Cap SL at Max Loss" or (not na(rawUpSl) and (close - rawUpSl) <= maxSlMove)
+upTrigger   = canEnter and upBreakEvent and upBodyOk and volOk and adxOk and upSlOk and not downTrigger
+
+if downTrigger
+    entryP = close
+    slP    = math.min(rawDownSl, entryP + maxSlMove)
+    slDist = slP - entryP
+    tpP    = entryP - (slDist * rrRatio)
+
+    activeEntry := entryP
+    activeSL    := slP
+    activeTP    := useFixedTp ? tpP : na
+    slTrailed   := false
+    lastEvent   := "DOWN (SELL)"
+    downArmed   := false
+
+    msgD = "DOWN (SELL) 0.01 Lot | Entry: " + str.tostring(entryP, "#.##") +
+           " | SL: " + str.tostring(slP, "#.##") +
+           " | Risk: $" + str.tostring(slDist * lotSize, "#.##")
+    strategy.entry("DOWN", strategy.short, qty=lotSize, alert_message=msgD)
+    strategy.exit("DOWN EXIT", from_entry="DOWN", stop=slP, limit=useFixedTp ? tpP : na)
+    alert(msgD, alert.freq_once_per_bar_close)
+
+if upTrigger
+    entryP = close
+    slP    = math.max(rawUpSl, entryP - maxSlMove)
+    slDist = entryP - slP
+    tpP    = entryP + (slDist * rrRatio)
+
+    activeEntry := entryP
+    activeSL    := slP
+    activeTP    := useFixedTp ? tpP : na
+    slTrailed   := false
+    lastEvent   := "UP (BUY)"
+    upArmed     := false
+
+    msgU = "UP (BUY) 0.01 Lot | Entry: " + str.tostring(entryP, "#.##") +
+           " | SL: " + str.tostring(slP, "#.##") +
+           " | Risk: $" + str.tostring(slDist * lotSize, "#.##")
+    strategy.entry("UP", strategy.long, qty=lotSize, alert_message=msgU)
+    strategy.exit("UP EXIT", from_entry="UP", stop=slP, limit=useFixedTp ? tpP : na)
+    alert(msgU, alert.freq_once_per_bar_close)
+
+if strategy.position_size == 0 and not downTrigger and not upTrigger
+    activeEntry := na
+    activeSL    := na
+    activeTP    := na
+    slTrailed   := false
+
+// ============================================================================
+// 7. VISUAL SIGNALS & SL/TP ZONES
+// ============================================================================
+plotshape(downTrigger, title="Down Signal", text="DOWN", style=shape.labeldown, location=location.abovebar, color=color.new(color.red, 0),  textcolor=color.white, size=size.small)
+plotshape(upTrigger,   title="Up Signal",   text="UP",   style=shape.labelup,   location=location.belowbar, color=color.new(color.lime, 0), textcolor=color.black, size=size.small)
+
+pEntry = plot(strategy.position_size != 0 ? activeEntry : na, "Entry", color=color.new(color.gray, 20), style=plot.style_linebr, linewidth=1)
+pSL    = plot(strategy.position_size != 0 ? activeSL    : na, "SL",    color=slTrailed ? color.new(color.aqua, 0) : color.new(color.red, 0), style=plot.style_linebr, linewidth=2)
+pTP    = plot(strategy.position_size != 0 and useFixedTp ? activeTP : na, "TP", color=color.new(color.lime, 0), style=plot.style_linebr, linewidth=2)
+
+fill(pEntry, pSL, color=slTrailed ? color.new(color.aqua, 88) : color.new(color.red, 85), title="Risk Zone")
+fill(pEntry, pTP, color=color.new(color.lime, 85), title="Reward Zone")
+
+// ============================================================================
+// 8. ON-CHART STATUS PANEL
+// ============================================================================
+var table panel = table.new(position.top_right, 2, 10, bgcolor=color.new(#12161f, 10), border_color=color.new(color.gray, 60), border_width=1)
+
+if barstate.islast
+    table.cell(panel, 0, 0, "Origin Collapse (0.01)", text_color=color.white, bgcolor=color.new(#1e293b, 0), text_size=size.small)
+    table.cell(panel, 1, 0, str.tostring(lotSize, "#.###") + " BTC | $" + str.tostring(accBalance, "#.##"), text_color=color.aqua, bgcolor=color.new(#1e293b, 0), text_size=size.small)
+
+    table.cell(panel, 0, 1, "DOWN Setup (High)", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 1, downArmed ? "ARMED | Brk " + str.tostring(downBreakLevel, "#.#") : "SCANNING", text_color=downArmed ? color.orange : color.gray, text_size=size.small)
+
+    table.cell(panel, 0, 2, "UP Setup (Low)", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 2, upArmed ? "ARMED | Brk " + str.tostring(upBreakLevel, "#.#") : "SCANNING", text_color=upArmed ? color.aqua : color.gray, text_size=size.small)
+
+    table.cell(panel, 0, 3, "Collapse Check", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 3, zonesCollapsed ? "COLLAPSED (STOP!)" : "CLEAR", text_color=zonesCollapsed ? color.black : color.lime, bgcolor=zonesCollapsed ? color.new(color.yellow, 0) : color.new(#12161f, 10), text_size=size.small)
+
+    table.cell(panel, 0, 4, "Exit Mode", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 4, useFixedTp ? "Collapse + TP 1:" + str.tostring(rrRatio, "#.#") : "Collapse Stop / SL", text_color=color.white, text_size=size.small)
+
+    table.cell(panel, 0, 5, "Max SL Move", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 5, "$" + str.tostring(maxSlMove, "#") + " (Max $" + str.tostring(maxLossUsd, "#.##") + ")", text_color=color.white, text_size=size.small)
+
+    table.cell(panel, 0, 6, "ADX (14)", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 6, str.tostring(adxVal, "#.#") + (adxOk ? " TREND" : " CHOP"), text_color=adxOk ? color.lime : color.gray, text_size=size.small)
+
+    table.cell(panel, 0, 7, "Active SL", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 7, not na(activeSL) ? str.tostring(activeSL, "#.##") : "-", text_color=slTrailed ? color.aqua : color.red, text_size=size.small)
+
+    table.cell(panel, 0, 8, "Position", text_color=color.silver, text_size=size.small)
+    posTxt = strategy.position_size < 0 ? "IN DOWN" : strategy.position_size > 0 ? "IN UP" : "FLAT"
+    posCol = strategy.position_size < 0 ? color.red : strategy.position_size > 0 ? color.lime : color.gray
+    table.cell(panel, 1, 8, posTxt, text_color=posCol, text_size=size.small)
+
+    table.cell(panel, 0, 9, "Last Event", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 9, lastEvent, text_color=color.yellow, text_size=size.small)
