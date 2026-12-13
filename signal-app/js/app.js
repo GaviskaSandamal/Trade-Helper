@@ -358,12 +358,20 @@ function startFeed() {
 const symbolSel = document.getElementById("symbolSelect");
 const tfSel = document.getElementById("tfSelect");
 const minConfSel = document.getElementById("minConfSelect");
+const exitModeSel = document.getElementById("exitModeSelect");
 symbolSel.value = config.symbol;
 tfSel.value = config.tf;
 minConfSel.value = String(config.minConf ?? 8);
+exitModeSel.value = config.exitMode || "hybrid";
 
 minConfSel.addEventListener("change", () => {
   config.minConf = Number(minConfSel.value);
+  localStorage.setItem("hl_pro_config", JSON.stringify(config));
+  if (lastCandles.length) updateUI(lastCandles, lastHtfCandles, false);
+});
+
+exitModeSel.addEventListener("change", () => {
+  config.exitMode = exitModeSel.value;
   localStorage.setItem("hl_pro_config", JSON.stringify(config));
   if (lastCandles.length) updateUI(lastCandles, lastHtfCandles, false);
 });
@@ -472,6 +480,7 @@ function populateSettingsForm() {
     const el = document.getElementById(`cfg_${id}`);
     if (el) el.value = config[id];
   }
+  document.getElementById("cfg_exitMode").value = config.exitMode || "hybrid";
   document.getElementById("cfg_trailMode").value = config.trailMode;
   document.getElementById("cfg_maxLossMode").value = config.maxLossMode;
 }
@@ -494,11 +503,13 @@ document.getElementById("btnSaveSettings").addEventListener("click", () => {
     const el = document.getElementById(`cfg_${id}`);
     if (el) config[id] = parseFloat(el.value);
   }
+  config.exitMode = document.getElementById("cfg_exitMode").value;
   config.trailMode = document.getElementById("cfg_trailMode").value;
   config.maxLossMode = document.getElementById("cfg_maxLossMode").value;
 
   localStorage.setItem("hl_pro_config", JSON.stringify(config));
   minConfSel.value = String(config.minConf);
+  exitModeSel.value = config.exitMode;
   modal.classList.remove("open");
   if (lastCandles.length) updateUI(lastCandles, lastHtfCandles, false);
 });

@@ -77,6 +77,7 @@ lotSize     = input.float(0.01,  "Fixed Order Lot Size (BTC)",        minval=0.0
 maxLossUsd  = input.float(6.0,   "Max Loss per Trade (USD)",          minval=0.5,   step=0.5,   group=grpRisk)
 maxLossMode = input.string("Skip Trade", "If Swing SL > Max Loss",    options=["Skip Trade", "Cap SL at Max Loss"], group=grpRisk, tooltip="Skip Trade = Avoids oversized volatile setups with poor R:R (higher win rate).")
 slAtrBuf    = input.float(0.20,  "SL Breathing Buffer (ATR)",         minval=0.0,   step=0.05,  group=grpRisk, tooltip="High/Low ekata tikak ehain SL thiyana nisa wick sweep walin early stop-out wena eka adu wenawa.")
+exitMode    = input.string("Hybrid (Trail SL + Opp Conf)", "Trade Exit Mode", options=["Trail SL + BE+", "Opp Confirmed Setup + $6 SL", "Hybrid (Trail SL + Opp Conf)"], group=grpRisk, tooltip="Trail SL + BE+ = Trailing SL & BE+ only.\nOpp Confirmed Setup + $6 SL = Holds trade until an opposite confirmed setup triggers (with $6 hard safety SL).\nHybrid = Keeps Trail SL + BE+ AND exits early on an opposite confirmed setup.")
 useTrailSl  = input.bool(true,   "Auto Update SL on New Setup",       group=grpRisk, tooltip="Aluth setup ekak awama SL eka auto aluth high/low ekata update wenawa.")
 trailMode   = input.string("New Setup Break", "   SL Update Trigger", options=["New Setup Break", "Every New Swing High/Low"], group=grpRisk)
 useAutoBe   = input.bool(true,   "Auto Lock Profit (BE+)",            group=grpRisk, tooltip="Trade eka trigger R ekata giyama SL eka profit ekak lock karala move wenawa (win rate wedi wenawa).")
@@ -370,7 +371,7 @@ var string lastSigType  = "WAIT"
 
 if sellOrderTrigger
     entryPx    = close
-    slPx       = math.min(rawSellSl, entryPx + maxSlMove)
+    slPx       = exitMode == "Opp Confirmed Setup + $6 SL" ? (entryPx + maxSlMove) : math.min(rawSellSl, entryPx + maxSlMove)
     slDist     = slPx - entryPx
     tpPx       = entryPx - (slDist * rrRatio)
     actualRisk = slDist * lotSize
@@ -390,7 +391,7 @@ if sellOrderTrigger
 
     msgSell = "SELL ORDER (" + str.tostring(lotSize, "#.###") + " Lot) | Entry: " + str.tostring(entryPx, format.mintick) +
               " | SL: " + str.tostring(slPx, format.mintick) +
-              (useFixedTp ? (" | TP: " + str.tostring(tpPx, format.mintick)) : " | Exit: Trail SL") +
+              (useFixedTp ? (" | TP: " + str.tostring(tpPx, format.mintick)) : (" | Exit: " + exitMode)) +
               " | Risk: $" + str.tostring(actualRisk, "#.##")
 
     strategy.entry("SELL", strategy.short, qty=lotSize, alert_message=msgSell)
@@ -399,7 +400,7 @@ if sellOrderTrigger
 
 if buyOrderTrigger
     entryPx    = close
-    slPx       = math.max(rawBuySl, entryPx - maxSlMove)
+    slPx       = exitMode == "Opp Confirmed Setup + $6 SL" ? (entryPx - maxSlMove) : math.max(rawBuySl, entryPx - maxSlMove)
     slDist     = entryPx - slPx
     tpPx       = entryPx + (slDist * rrRatio)
     actualRisk = slDist * lotSize
@@ -419,7 +420,7 @@ if buyOrderTrigger
 
     msgBuy = "BUY ORDER (" + str.tostring(lotSize, "#.###") + " Lot) | Entry: " + str.tostring(entryPx, format.mintick) +
              " | SL: " + str.tostring(slPx, format.mintick) +
-             (useFixedTp ? (" | TP: " + str.tostring(tpPx, format.mintick)) : " | Exit: Trail SL") +
+             (useFixedTp ? (" | TP: " + str.tostring(tpPx, format.mintick)) : (" | Exit: " + exitMode)) +
              " | Risk: $" + str.tostring(actualRisk, "#.##")
 
     strategy.entry("BUY", strategy.long, qty=lotSize, alert_message=msgBuy)
@@ -427,69 +428,89 @@ if buyOrderTrigger
     alert(msgBuy, alert.freq_once_per_bar_close)
 
 // ============================================================================
-// 9. AUTO PROFIT-LOCK (BE+) + SMART TRAILING SL ON NEW SETUP (CLOSE BY SL)
+// 9. OPPOSITE CONFIRMED EXIT + AUTO BE+ + SMART TRAILING SL
 // ============================================================================
-feeBuf = (feePct / 100.0) + 0.0001
+feeBuf         = (feePct / 100.0) + 0.0001
+useOppConfExit = exitMode == "Opp Confirmed Setup + $6 SL" or exitMode == "Hybrid (Trail SL + Opp Conf)"
+useTrailAndBe  = exitMode != "Opp Confirmed Setup + $6 SL"
 
 if strategy.position_size < 0 and not na(activeSL)
-    if useAutoBe and not beHit and not na(activeSlDist) and low <= activeEntry - (activeSlDist * beTriggerR)
-        beHit := true
-        beSl   = activeEntry * (1.0 - feeBuf) - (activeSlDist * beLockR)
-        if beSl < activeSL
-            activeSL   := beSl
-            slAdjusted := true
-            label.new(bar_index, activeSL, "SL -> BE+", style=label.style_label_down, color=color.new(color.lime, 15), textcolor=color.black, size=size.tiny)
-            alert("SELL SL LOCKED IN PROFIT (BE+): " + str.tostring(activeSL, format.mintick), alert.freq_once_per_bar_close)
+    bool oppClosed = false
+    if useOppConfExit and buyArmed and buyConfOk and close > highestRedOp
+        strategy.close("SELL", comment="OPP CONF BUY")
+        buyArmed  := false
+        oppClosed := true
+        label.new(bar_index, low, "OPP EXIT", style=label.style_label_up, color=color.new(color.yellow, 0), textcolor=color.black, size=size.tiny)
+        alert("SELL CLOSED (OPP CONFIRMED BUY) @ " + str.tostring(close, format.mintick), alert.freq_once_per_bar_close)
 
-    if useTrailSl
-        float candSellSl = na
-        if trailMode == "New Setup Break" and sellArmed and close < lowestGreenOp
-            candSellSl := lastHighPrice + slBuf
-            sellArmed  := false
-            if showBreakLine and not na(sellBreakLine)
-                line.set_x2(sellBreakLine, bar_index)
-                line.set_color(sellBreakLine, color.new(color.aqua, 0))
-        else if trailMode == "Every New Swing High/Low" and not na(ph)
-            candSellSl := ph + slBuf
+    if not oppClosed
+        if useTrailAndBe and useAutoBe and not beHit and not na(activeSlDist) and low <= activeEntry - (activeSlDist * beTriggerR)
+            beHit := true
+            beSl   = activeEntry * (1.0 - feeBuf) - (activeSlDist * beLockR)
+            if beSl < activeSL
+                activeSL   := beSl
+                slAdjusted := true
+                label.new(bar_index, activeSL, "SL -> BE+", style=label.style_label_down, color=color.new(color.lime, 15), textcolor=color.black, size=size.tiny)
+                alert("SELL SL LOCKED IN PROFIT (BE+): " + str.tostring(activeSL, format.mintick), alert.freq_once_per_bar_close)
 
-        // Only tighten SL downward (never widen SL)
-        if not na(candSellSl) and candSellSl < activeSL and candSellSl > close
-            activeSL   := candSellSl
-            slAdjusted := true
-            label.new(bar_index, activeSL, "SL ADJ", style=label.style_label_down, color=color.new(color.aqua, 10), textcolor=color.black, size=size.tiny)
-            alert("SELL SL UPDATED (NEW SETUP) -> " + str.tostring(activeSL, format.mintick), alert.freq_once_per_bar_close)
+        if useTrailAndBe and useTrailSl
+            float candSellSl = na
+            if trailMode == "New Setup Break" and sellArmed and close < lowestGreenOp
+                candSellSl := lastHighPrice + slBuf
+                sellArmed  := false
+                if showBreakLine and not na(sellBreakLine)
+                    line.set_x2(sellBreakLine, bar_index)
+                    line.set_color(sellBreakLine, color.new(color.aqua, 0))
+            else if trailMode == "Every New Swing High/Low" and not na(ph)
+                candSellSl := ph + slBuf
 
-    strategy.exit("SELL EXIT", from_entry="SELL", stop=activeSL, limit=useFixedTp ? activeTP : na)
+            // Only tighten SL downward (never widen SL)
+            if not na(candSellSl) and candSellSl < activeSL and candSellSl > close
+                activeSL   := candSellSl
+                slAdjusted := true
+                label.new(bar_index, activeSL, "SL ADJ", style=label.style_label_down, color=color.new(color.aqua, 10), textcolor=color.black, size=size.tiny)
+                alert("SELL SL UPDATED (NEW SETUP) -> " + str.tostring(activeSL, format.mintick), alert.freq_once_per_bar_close)
+
+        strategy.exit("SELL EXIT", from_entry="SELL", stop=activeSL, limit=useFixedTp ? activeTP : na)
 
 if strategy.position_size > 0 and not na(activeSL)
-    if useAutoBe and not beHit and not na(activeSlDist) and high >= activeEntry + (activeSlDist * beTriggerR)
-        beHit := true
-        beSl   = activeEntry * (1.0 + feeBuf) + (activeSlDist * beLockR)
-        if beSl > activeSL
-            activeSL   := beSl
-            slAdjusted := true
-            label.new(bar_index, activeSL, "SL -> BE+", style=label.style_label_up, color=color.new(color.lime, 15), textcolor=color.black, size=size.tiny)
-            alert("BUY SL LOCKED IN PROFIT (BE+): " + str.tostring(activeSL, format.mintick), alert.freq_once_per_bar_close)
+    bool oppClosed = false
+    if useOppConfExit and sellArmed and sellConfOk and close < lowestGreenOp
+        strategy.close("BUY", comment="OPP CONF SELL")
+        sellArmed := false
+        oppClosed := true
+        label.new(bar_index, high, "OPP EXIT", style=label.style_label_down, color=color.new(color.yellow, 0), textcolor=color.black, size=size.tiny)
+        alert("BUY CLOSED (OPP CONFIRMED SELL) @ " + str.tostring(close, format.mintick), alert.freq_once_per_bar_close)
 
-    if useTrailSl
-        float candBuySl = na
-        if trailMode == "New Setup Break" and buyArmed and close > highestRedOp
-            candBuySl := lastLowPrice - slBuf
-            buyArmed  := false
-            if showBreakLine and not na(buyBreakLine)
-                line.set_x2(buyBreakLine, bar_index)
-                line.set_color(buyBreakLine, color.new(color.aqua, 0))
-        else if trailMode == "Every New Swing High/Low" and not na(pl)
-            candBuySl := pl - slBuf
+    if not oppClosed
+        if useTrailAndBe and useAutoBe and not beHit and not na(activeSlDist) and high >= activeEntry + (activeSlDist * beTriggerR)
+            beHit := true
+            beSl   = activeEntry * (1.0 + feeBuf) + (activeSlDist * beLockR)
+            if beSl > activeSL
+                activeSL   := beSl
+                slAdjusted := true
+                label.new(bar_index, activeSL, "SL -> BE+", style=label.style_label_up, color=color.new(color.lime, 15), textcolor=color.black, size=size.tiny)
+                alert("BUY SL LOCKED IN PROFIT (BE+): " + str.tostring(activeSL, format.mintick), alert.freq_once_per_bar_close)
 
-        // Only tighten SL upward (never widen SL)
-        if not na(candBuySl) and candBuySl > activeSL and candBuySl < close
-            activeSL   := candBuySl
-            slAdjusted := true
-            label.new(bar_index, activeSL, "SL ADJ", style=label.style_label_up, color=color.new(color.aqua, 10), textcolor=color.black, size=size.tiny)
-            alert("BUY SL UPDATED (NEW SETUP) -> " + str.tostring(activeSL, format.mintick), alert.freq_once_per_bar_close)
+        if useTrailAndBe and useTrailSl
+            float candBuySl = na
+            if trailMode == "New Setup Break" and buyArmed and close > highestRedOp
+                candBuySl := lastLowPrice - slBuf
+                buyArmed  := false
+                if showBreakLine and not na(buyBreakLine)
+                    line.set_x2(buyBreakLine, bar_index)
+                    line.set_color(buyBreakLine, color.new(color.aqua, 0))
+            else if trailMode == "Every New Swing High/Low" and not na(pl)
+                candBuySl := pl - slBuf
 
-    strategy.exit("BUY EXIT", from_entry="BUY", stop=activeSL, limit=useFixedTp ? activeTP : na)
+            // Only tighten SL upward (never widen SL)
+            if not na(candBuySl) and candBuySl > activeSL and candBuySl < close
+                activeSL   := candBuySl
+                slAdjusted := true
+                label.new(bar_index, activeSL, "SL ADJ", style=label.style_label_up, color=color.new(color.aqua, 10), textcolor=color.black, size=size.tiny)
+                alert("BUY SL UPDATED (NEW SETUP) -> " + str.tostring(activeSL, format.mintick), alert.freq_once_per_bar_close)
+
+        strategy.exit("BUY EXIT", from_entry="BUY", stop=activeSL, limit=useFixedTp ? activeTP : na)
 
 if strategy.position_size == 0 and not sellOrderTrigger and not buyOrderTrigger
     activeEntry  := na
@@ -551,7 +572,8 @@ if showPanel and barstate.islast
     table.cell(panel, 1, 8, str.tostring(adxVal, "#.#") + " | RSI " + str.tostring(rsiVal, "#.#"), text_color=adxVal >= adxMin ? color.lime : color.gray, text_size=size.small)
 
     table.cell(panel, 0, 9, "Exit Mode", text_color=color.silver, text_size=size.small)
-    table.cell(panel, 1, 9, useFixedTp ? "Trail SL + TP 1:" + str.tostring(rrRatio, "#.#") : "Trail SL + BE+", text_color=color.yellow, text_size=size.small)
+    exitShort = exitMode == "Opp Confirmed Setup + $6 SL" ? "Opp Conf + $6 SL" : exitMode == "Hybrid (Trail SL + Opp Conf)" ? "Hybrid (SL + Opp)" : "Trail SL + BE+"
+    table.cell(panel, 1, 9, exitShort, text_color=color.yellow, text_size=size.small)
 
     table.cell(panel, 0, 10, "Position", text_color=color.silver, text_size=size.small)
     posTxt = strategy.position_size < 0 ? (slAdjusted ? "IN SELL (SL ADJ)" : "IN SELL") : strategy.position_size > 0 ? (slAdjusted ? "IN BUY (SL ADJ)" : "IN BUY") : "FLAT"

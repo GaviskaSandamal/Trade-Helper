@@ -44,6 +44,11 @@
         <option value="5">Min 5/8 Conf</option>
         <option value="4">Min 4/8 Conf</option>
       </select>
+      <select id="exitModeSelect" class="ctrl-select" aria-label="Exit Mode" title="Trade Exit Mode">
+        <option value="hybrid" selected>Exit: Hybrid (SL+Opp)</option>
+        <option value="opp_conf">Exit: Opp Conf + $6 SL</option>
+        <option value="trail">Exit: Trail SL + BE+</option>
+      </select>
       <div id="livePrice" class="live-price">$--.--</div>
     </div>
 
@@ -197,6 +202,13 @@
               </select>
             </label>
             <label>SL Buffer (ATR) <input type="number" id="cfg_slAtrBuf" step="0.05" min="0" max="2" /></label>
+            <label>Trade Exit Mode
+              <select id="cfg_exitMode">
+                <option value="hybrid">Hybrid (SL + Opp Conf)</option>
+                <option value="opp_conf">Opp Conf + $6 SL</option>
+                <option value="trail">Trail SL + BE+</option>
+              </select>
+            </label>
             <label><input type="checkbox" id="cfg_useTrailSl" /> Auto Update SL on New Setup</label>
             <label>SL Update Trigger
               <select id="cfg_trailMode">

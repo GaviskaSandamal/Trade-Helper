@@ -47,6 +47,7 @@ export const DEFAULT_CONFIG = {
   maxLossUsd: 6.0,
   maxLossMode: "skip", // "skip" | "cap"
   slAtrBuf: 0.20,
+  exitMode: "hybrid", // "trail" | "opp_conf" | "hybrid"
   useTrailSl: true,
   trailMode: "break", // "break" | "swing"
   useAutoBe: true,
@@ -650,9 +651,13 @@ export function runStrategy(candles, htfCandles, cfgInput = {}) {
       buyWithinMax &&
       !sellTrigger;
 
+    const exitMode = cfg.exitMode || "hybrid";
+    const useOppConfExit = exitMode === "opp_conf" || exitMode === "hybrid";
+    const useTrailAndBe = exitMode !== "opp_conf";
+
     if (sellTrigger) {
       const entryPx = c.close;
-      const slPx = Math.min(rawSellSl, entryPx + maxSlMove);
+      const slPx = exitMode === "opp_conf" ? entryPx + maxSlMove : Math.min(rawSellSl, entryPx + maxSlMove);
       const slDist = slPx - entryPx;
       const tpPx = entryPx - slDist * cfg.rrRatio;
       const riskUsd = slDist * cfg.lotSize;
@@ -688,7 +693,7 @@ export function runStrategy(candles, htfCandles, cfgInput = {}) {
       });
     } else if (buyTrigger) {
       const entryPx = c.close;
-      const slPx = Math.max(rawBuySl, entryPx - maxSlMove);
+      const slPx = exitMode === "opp_conf" ? entryPx - maxSlMove : Math.max(rawBuySl, entryPx - maxSlMove);
       const slDist = entryPx - slPx;
       const tpPx = entryPx + slDist * cfg.rrRatio;
       const riskUsd = slDist * cfg.lotSize;
@@ -723,10 +728,74 @@ export function runStrategy(candles, htfCandles, cfgInput = {}) {
         msg: `BUY ORDER | Entry: ${entryPx.toFixed(2)} | SL: ${slPx.toFixed(2)} | Risk: $${riskUsd.toFixed(2)}`,
       });
     } else if (posDir !== 0 && activeSL !== null) {
-      // 6. Manage Open Trade: Auto BE+ & Smart Trailing SL on New Setup
+      // 6A. Opposite Confirmed Setup Exit (for opp_conf and hybrid modes)
+      let oppClosed = false;
+      if (useOppConfExit) {
+        if (posDir === -1 && buyArmed && buyConfOk && c.close > highestRedOp) {
+          buyArmed = false;
+          oppClosed = true;
+        } else if (posDir === 1 && sellArmed && sellConfOk && c.close < lowestGreenOp) {
+          sellArmed = false;
+          oppClosed = true;
+        }
+      }
+
+      if (oppClosed) {
+        const exitPrice = c.close;
+        const dirName = posDir === -1 ? "SELL" : "BUY";
+        const oppReason = posDir === -1 ? "OPP CONF BUY" : "OPP CONF SELL";
+        const grossPnl = posDir === -1 ? (activeEntry - exitPrice) * cfg.lotSize : (exitPrice - activeEntry) * cfg.lotSize;
+        const fees = (activeEntry + exitPrice) * cfg.lotSize * (cfg.feePct / 200);
+        const netPnl = grossPnl - fees;
+
+        trades.push({
+          dir: dirName,
+          entryTime: activeEntryTime,
+          exitTime: c.time,
+          entry: activeEntry,
+          exit: exitPrice,
+          reason: oppReason,
+          pnl: netPnl,
+          win: netPnl > 0,
+        });
+
+        markers.push({
+          time: c.time,
+          position: posDir === -1 ? "belowBar" : "aboveBar",
+          color: "#facc15",
+          shape: "circle",
+          text: "OPP EXIT",
+        });
+
+        events.push({
+          id: `oppexit-${c.time}-${posDir}`,
+          type: "CLOSE",
+          dir: dirName,
+          time: c.time,
+          price: exitPrice,
+          reason: oppReason,
+          pnl: netPnl,
+          msg: `${dirName} CLOSED (${oppReason}) @ ${exitPrice.toFixed(2)} | PnL: ${
+            netPnl >= 0 ? "+" : ""
+          }$${netPnl.toFixed(2)}`,
+        });
+
+        posDir = 0;
+        activeEntry = null;
+        activeSL = null;
+        activeSlDist = null;
+        activeTP = null;
+        activeEntryTime = null;
+        beHit = false;
+        slAdjusted = false;
+        lastCloseBar = i;
+        continue;
+      }
+
+      // 6B. Manage Open Trade: Auto BE+ & Smart Trailing SL on New Setup
       const feeBuf = cfg.feePct / 100 + 0.0001;
 
-      if (posDir === -1) {
+      if (useTrailAndBe && posDir === -1) {
         if (cfg.useAutoBe && !beHit && activeSlDist && c.low <= activeEntry - activeSlDist * cfg.beTriggerR) {
           beHit = true;
           const beSl = activeEntry * (1 - feeBuf) - activeSlDist * cfg.beLockR;
@@ -767,7 +836,7 @@ export function runStrategy(candles, htfCandles, cfgInput = {}) {
             });
           }
         }
-      } else if (posDir === 1) {
+      } else if (useTrailAndBe && posDir === 1) {
         if (cfg.useAutoBe && !beHit && activeSlDist && c.high >= activeEntry + activeSlDist * cfg.beTriggerR) {
           beHit = true;
           const beSl = activeEntry * (1 + feeBuf) + activeSlDist * cfg.beLockR;

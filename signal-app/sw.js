@@ -1,4 +1,4 @@
-const CACHE_NAME = "hl-open-pro-v3";
+const CACHE_NAME = "hl-open-pro-v4";
 const ASSETS = [
   "./",
   "./index.html",
