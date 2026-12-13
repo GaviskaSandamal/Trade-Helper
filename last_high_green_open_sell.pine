@@ -38,6 +38,7 @@ maxWaitBars         = input.int(40,     "   Max Bars to Wait for Break",        
 // 2. INPUTS — HIGH WIN-RATE & PROFIT FACTOR CONFIRMATIONS
 // ============================================================================
 grpConf = "3. High Win-Rate Confirmations"
+minConf       = input.int(8,      "Min Confirmations Required (1-8)",       minval=1, maxval=8, group=grpConf, tooltip="8 = Highest win rate & PF | 6 = More trades with balanced profit. Any disabled filter counts as passed.")
 useHtfTrend   = input.bool(true,  "1. Higher-Timeframe Trend Filter",       group=grpConf, tooltip="HTF EMA trend ekata anuwa witharak trade ganne (counter-trend fakeouts nawaththanawa).")
 htfTf         = input.timeframe("15", "   Higher Timeframe",                group=grpConf)
 htfEmaLen     = input.int(50,     "   HTF EMA Length",                      minval=10, group=grpConf)
@@ -349,8 +350,11 @@ rawBuyDist    = not na(rawBuySl) ? (close - rawBuySl) : na
 buySlAtrOk    = not useAtrFilter or (not na(rawBuyDist) and rawBuyDist >= atrVal * minSlAtr)
 buyWithinMax  = maxLossMode == "Cap SL at Max Loss" or (not na(rawBuyDist) and rawBuyDist <= maxSlMove)
 
-sellConfOk = sellHtfOk and sellRibbonOk and sellAdxOk and sellBodyOk and volOk and sellRsiOk and sellVwapOk and candleAtrOk and sellSlAtrOk
-buyConfOk  = buyHtfOk  and buyRibbonOk  and buyAdxOk  and buyBodyOk  and volOk and buyRsiOk  and buyVwapOk  and candleAtrOk and buySlAtrOk
+sellScore  = (sellHtfOk ? 1 : 0) + (sellRibbonOk ? 1 : 0) + (sellAdxOk ? 1 : 0) + (sellBodyOk ? 1 : 0) + (volOk ? 1 : 0) + (sellRsiOk ? 1 : 0) + (sellVwapOk ? 1 : 0) + ((candleAtrOk and sellSlAtrOk) ? 1 : 0)
+buyScore   = (buyHtfOk  ? 1 : 0) + (buyRibbonOk  ? 1 : 0) + (buyAdxOk  ? 1 : 0) + (buyBodyOk  ? 1 : 0) + (volOk ? 1 : 0) + (buyRsiOk  ? 1 : 0) + (buyVwapOk  ? 1 : 0) + ((candleAtrOk and buySlAtrOk) ? 1 : 0)
+
+sellConfOk = sellScore >= minConf
+buyConfOk  = buyScore  >= minConf
 
 // Final Confirmed Order Triggers (on candle close)
 sellOrderTrigger = enableSell and sellArmed and sellConfOk and cooldownOk and strategy.position_size == 0 and close < lowestGreenOp and lastHighPrice > close and sellWithinMax
@@ -514,16 +518,13 @@ fill(pEntry, pTP, color=color.new(color.lime, 85), title="Reward Zone")
 var table panel = table.new(position.top_right, 2, 12, bgcolor=color.new(#12161f, 10), border_color=color.new(color.gray, 60), border_width=1)
 
 if showPanel and barstate.islast
-    sellScore = (sellHtfOk ? 1 : 0) + (sellRibbonOk ? 1 : 0) + (sellAdxOk ? 1 : 0) + (sellBodyOk ? 1 : 0) + (volOk ? 1 : 0) + (sellRsiOk ? 1 : 0) + (sellVwapOk ? 1 : 0) + ((candleAtrOk and sellSlAtrOk) ? 1 : 0)
-    buyScore  = (buyHtfOk  ? 1 : 0) + (buyRibbonOk  ? 1 : 0) + (buyAdxOk  ? 1 : 0) + (buyBodyOk  ? 1 : 0) + (volOk ? 1 : 0) + (buyRsiOk  ? 1 : 0) + (buyVwapOk  ? 1 : 0) + ((candleAtrOk and buySlAtrOk) ? 1 : 0)
-
     totalTrades = strategy.closedtrades
     winRate     = totalTrades > 0 ? (strategy.wintrades / totalTrades) * 100.0 : na
     pf          = math.abs(strategy.grossloss) > 0 ? (strategy.grossprofit / math.abs(strategy.grossloss)) : na
     htfBiasTxt  = htfClose > htfEma ? "BULL (" + htfTf + ")" : "BEAR (" + htfTf + ")"
 
     table.cell(panel, 0, 0, "HL Open Pro B/S", text_color=color.white, bgcolor=color.new(#1e293b, 0), text_size=size.small)
-    table.cell(panel, 1, 0, str.tostring(lotSize, "#.###") + " BTC | $" + str.tostring(accBalance, "#.##"), text_color=color.aqua, bgcolor=color.new(#1e293b, 0), text_size=size.small)
+    table.cell(panel, 1, 0, str.tostring(lotSize, "#.###") + " BTC | Min " + str.tostring(minConf) + "/8", text_color=color.aqua, bgcolor=color.new(#1e293b, 0), text_size=size.small)
 
     table.cell(panel, 0, 1, "Win Rate / Trades", text_color=color.silver, text_size=size.small)
     table.cell(panel, 1, 1, not na(winRate) ? str.tostring(winRate, "#.#") + "% (" + str.tostring(totalTrades) + ")" : "0 Trades", text_color=(not na(winRate) and winRate >= 50) ? color.lime : color.orange, text_size=size.small)
@@ -535,13 +536,13 @@ if showPanel and barstate.islast
     table.cell(panel, 1, 3, htfBiasTxt, text_color=htfClose > htfEma ? color.lime : color.red, text_size=size.small)
 
     table.cell(panel, 0, 4, "SELL Setup", text_color=color.silver, text_size=size.small)
-    table.cell(panel, 1, 4, sellArmed ? "ARMED (" + str.tostring(sellScore) + "/8)" : "WAITING HIGH", text_color=sellArmed ? (sellScore == 8 ? color.red : color.orange) : color.gray, text_size=size.small)
+    table.cell(panel, 1, 4, sellArmed ? "ARMED (" + str.tostring(sellScore) + "/8)" : "WAITING HIGH", text_color=sellArmed ? (sellScore >= minConf ? color.red : color.orange) : color.gray, text_size=size.small)
 
     table.cell(panel, 0, 5, "High / G-Open", text_color=color.silver, text_size=size.small)
     table.cell(panel, 1, 5, sellArmed ? str.tostring(lastHighPrice, format.mintick) + " / " + str.tostring(lowestGreenOp, format.mintick) : "-", text_color=color.orange, text_size=size.small)
 
     table.cell(panel, 0, 6, "BUY Setup", text_color=color.silver, text_size=size.small)
-    table.cell(panel, 1, 6, buyArmed ? "ARMED (" + str.tostring(buyScore) + "/8)" : "WAITING LOW", text_color=buyArmed ? (buyScore == 8 ? color.lime : color.aqua) : color.gray, text_size=size.small)
+    table.cell(panel, 1, 6, buyArmed ? "ARMED (" + str.tostring(buyScore) + "/8)" : "WAITING LOW", text_color=buyArmed ? (buyScore >= minConf ? color.lime : color.aqua) : color.gray, text_size=size.small)
 
     table.cell(panel, 0, 7, "Low / R-Open", text_color=color.silver, text_size=size.small)
     table.cell(panel, 1, 7, buyArmed ? str.tostring(lastLowPrice, format.mintick) + " / " + str.tostring(highestRedOp, format.mintick) : "-", text_color=color.aqua, text_size=size.small)

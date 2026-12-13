@@ -19,6 +19,7 @@ export const DEFAULT_CONFIG = {
   maxWaitBars: 40,
 
   // 8 High Win-Rate Confirmations
+  minConf: 8,
   useHtfTrend: true,
   htfEmaLen: 50,
   useRibbonConf: true,
@@ -576,10 +577,29 @@ export function runStrategy(candles, htfCandles, cfgInput = {}) {
     const buySlAtrOk = !cfg.useAtrFilter || (rawBuyDist !== null && rawBuyDist >= atr[i] * cfg.minSlAtr);
     const buyWithinMax = cfg.maxLossMode === "cap" || (rawBuyDist !== null && rawBuyDist <= maxSlMove);
 
-    const sellConfOk =
-      sellHtfOk && sellRibbonOk && sellAdxOk && sellBodyOk && volOk && sellRsiOk && sellVwapOk && candleAtrOk && sellSlAtrOk;
-    const buyConfOk =
-      buyHtfOk && buyRibbonOk && buyAdxOk && buyBodyOk && volOk && buyRsiOk && buyVwapOk && candleAtrOk && buySlAtrOk;
+    const sellScore =
+      (sellHtfOk ? 1 : 0) +
+      (sellRibbonOk ? 1 : 0) +
+      (sellAdxOk ? 1 : 0) +
+      (sellBodyOk ? 1 : 0) +
+      (volOk ? 1 : 0) +
+      (sellRsiOk ? 1 : 0) +
+      (sellVwapOk ? 1 : 0) +
+      (candleAtrOk && sellSlAtrOk ? 1 : 0);
+
+    const buyScore =
+      (buyHtfOk ? 1 : 0) +
+      (buyRibbonOk ? 1 : 0) +
+      (buyAdxOk ? 1 : 0) +
+      (buyBodyOk ? 1 : 0) +
+      (volOk ? 1 : 0) +
+      (buyRsiOk ? 1 : 0) +
+      (buyVwapOk ? 1 : 0) +
+      (candleAtrOk && buySlAtrOk ? 1 : 0);
+
+    const minReq = cfg.minConf ?? 8;
+    const sellConfOk = sellScore >= minReq;
+    const buyConfOk = buyScore >= minReq;
 
     latestChecks = {
       htfBias: htf.close === null ? "LOADING" : htf.close > htf.ema ? "BULL" : "BEAR",

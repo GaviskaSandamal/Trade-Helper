@@ -37,6 +37,13 @@
         <option value="5m" selected>5m (HTF 15m)</option>
         <option value="15m">15m (HTF 1h)</option>
       </select>
+      <select id="minConfSelect" class="ctrl-select" aria-label="Min Confirmations" title="Min Confirmations Required">
+        <option value="8" selected>Min 8/8 Conf</option>
+        <option value="7">Min 7/8 Conf</option>
+        <option value="6">Min 6/8 Conf</option>
+        <option value="5">Min 5/8 Conf</option>
+        <option value="4">Min 4/8 Conf</option>
+      </select>
       <div id="livePrice" class="live-price">$--.--</div>
     </div>
 
@@ -168,6 +175,7 @@
         <div class="cfg-section">
           <h4>Swing & Filter Thresholds</h4>
           <div class="cfg-grid">
+            <label>Min Confirmations (1-8) <input type="number" id="cfg_minConf" min="1" max="8" /></label>
             <label>Swing Left Bars <input type="number" id="cfg_swingLeft" min="1" max="20" /></label>
             <label>Swing Right Bars <input type="number" id="cfg_swingRight" min="1" max="10" /></label>
             <label>Min ADX <input type="number" id="cfg_adxMin" step="1" min="10" max="40" /></label>

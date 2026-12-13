@@ -268,14 +268,14 @@ function updateUI(candles, htfCandles, isNewBarClose) {
   const buyScore = Object.values(st.checks.buy || {}).filter(Boolean).length;
 
   document.getElementById("sellStatus").textContent = st.sellArmed
-    ? `ARMED • ${sellScore}/8 Conf (${st.greenCount}G)`
+    ? `ARMED • ${sellScore}/8 (Min ${config.minConf}) • ${st.greenCount}G`
     : "WAITING HIGH";
   document.getElementById("sellHigh").textContent = st.sellArmed ? `$${fmtPrice(st.lastHighPrice)}` : "-";
   document.getElementById("sellBreak").textContent = st.sellArmed ? `$${fmtPrice(st.lowestGreenOp)}` : "-";
   renderChecklist("sellChecklist", st.checks.sell);
 
   document.getElementById("buyStatus").textContent = st.buyArmed
-    ? `ARMED • ${buyScore}/8 Conf (${st.redCount}R)`
+    ? `ARMED • ${buyScore}/8 (Min ${config.minConf}) • ${st.redCount}R`
     : "WAITING LOW";
   document.getElementById("buyLow").textContent = st.buyArmed ? `$${fmtPrice(st.lastLowPrice)}` : "-";
   document.getElementById("buyBreak").textContent = st.buyArmed ? `$${fmtPrice(st.highestRedOp)}` : "-";
@@ -357,8 +357,16 @@ function startFeed() {
 // ============================================================================
 const symbolSel = document.getElementById("symbolSelect");
 const tfSel = document.getElementById("tfSelect");
+const minConfSel = document.getElementById("minConfSelect");
 symbolSel.value = config.symbol;
 tfSel.value = config.tf;
+minConfSel.value = String(config.minConf ?? 8);
+
+minConfSel.addEventListener("change", () => {
+  config.minConf = Number(minConfSel.value);
+  localStorage.setItem("hl_pro_config", JSON.stringify(config));
+  if (lastCandles.length) updateUI(lastCandles, lastHtfCandles, false);
+});
 
 symbolSel.addEventListener("change", () => {
   config.symbol = symbolSel.value;
@@ -457,7 +465,7 @@ function populateSettingsForm() {
     if (el) el.checked = Boolean(config[id]);
   }
   const nums = [
-    "swingLeft", "swingRight", "adxMin", "minBodyRatio", "volMult",
+    "minConf", "swingLeft", "swingRight", "adxMin", "minBodyRatio", "volMult",
     "lotSize", "maxLossUsd", "slAtrBuf", "beTriggerR", "beLockR", "rrRatio"
   ];
   for (const id of nums) {
@@ -479,7 +487,7 @@ document.getElementById("btnSaveSettings").addEventListener("click", () => {
     if (el) config[id] = el.checked;
   }
   const nums = [
-    "swingLeft", "swingRight", "adxMin", "minBodyRatio", "volMult",
+    "minConf", "swingLeft", "swingRight", "adxMin", "minBodyRatio", "volMult",
     "lotSize", "maxLossUsd", "slAtrBuf", "beTriggerR", "beLockR", "rrRatio"
   ];
   for (const id of nums) {
@@ -490,6 +498,7 @@ document.getElementById("btnSaveSettings").addEventListener("click", () => {
   config.maxLossMode = document.getElementById("cfg_maxLossMode").value;
 
   localStorage.setItem("hl_pro_config", JSON.stringify(config));
+  minConfSel.value = String(config.minConf);
   modal.classList.remove("open");
   if (lastCandles.length) updateUI(lastCandles, lastHtfCandles, false);
 });
