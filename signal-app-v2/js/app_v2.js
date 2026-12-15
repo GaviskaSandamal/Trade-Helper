@@ -134,11 +134,18 @@ function recomputeAndRender(data, updatedSym) {
       : st.posDir === -1 ? `<span class="chip-tag tag-sell">IN SELL</span>`
       : st.stTrend === 1 ? `<span class="chip-tag tag-buy">ST UP</span>`
       : `<span class="chip-tag tag-sell">ST DN</span>`;
+    let subHtml = `${r.stats.wins}W/${r.stats.losses}L • ${r.stats.netPnl >= 0 ? "+" : ""}$${r.stats.netPnl.toFixed(1)}`;
+    if (st.posDir !== 0 && st.activeEntry && st.activeQty) {
+      const openPnl =
+        (st.posDir === 1 ? r.lastPrice - st.activeEntry : st.activeEntry - r.lastPrice) * st.activeQty -
+        (st.activeEntry + r.lastPrice) * st.activeQty * (config.feePct / 200);
+      subHtml = `Live: <b class="${openPnl >= 0 ? "up" : "down"}">${openPnl >= 0 ? "+" : ""}$${openPnl.toFixed(2)}</b>`;
+    }
     return `
       <button class="coin-chip ${isSel ? "active" : ""}" data-sym="${sym}">
         <div class="chip-top"><b>${sym.replace("USDT", "")}</b>${tag}</div>
         <div class="chip-px ${up ? "up" : "down"}">$${fmtPx(r.lastPrice)}</div>
-        <div class="chip-sub">${r.stats.wins}W/${r.stats.losses}L • ${r.stats.netPnl >= 0 ? "+" : ""}$${r.stats.netPnl.toFixed(1)}</div>
+        <div class="chip-sub">${subHtml}</div>
       </button>
     `;
   }).join("");
@@ -217,6 +224,18 @@ function renderActiveCoin(fit) {
 
   document.getElementById("posEntry").textContent = st.posDir !== 0 ? `$${fmtPx(st.activeEntry)}` : "-";
   document.getElementById("posSL").textContent = st.posDir !== 0 ? `$${fmtPx(st.activeSL)}` : "-";
+  const livePnlEl = document.getElementById("posLivePnl");
+  if (st.posDir !== 0 && st.activeEntry && st.activeQty) {
+    const gross = (st.posDir === 1 ? r.lastPrice - st.activeEntry : st.activeEntry - r.lastPrice) * st.activeQty;
+    const fee = (st.activeEntry + r.lastPrice) * st.activeQty * (config.feePct / 200);
+    const openPnl = gross - fee;
+    const rMult = config.maxLossUsd > 0 ? openPnl / config.maxLossUsd : 0;
+    livePnlEl.textContent = `${openPnl >= 0 ? "+" : ""}$${openPnl.toFixed(2)} (${rMult >= 0 ? "+" : ""}${rMult.toFixed(2)}R)`;
+    livePnlEl.className = openPnl >= 0 ? "up" : "down";
+  } else {
+    livePnlEl.textContent = "-";
+    livePnlEl.className = "";
+  }
 
   // Selected Coin SuperTrend Info Card
   document.getElementById("coinStDir").textContent = st.stTrend === 1 ? "UPTREND (GREEN)" : "DOWNTREND (RED)";
