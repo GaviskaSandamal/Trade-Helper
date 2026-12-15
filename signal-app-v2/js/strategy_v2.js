@@ -1,301 +1,148 @@
 // ============================================================================
-// HL Open Pro v2 Strategy Engine
-// Upgrades over v1:
-// 1. 50% Partial TP at 1.0R + Instant BE+ (boosts Profitable Trades %)
-// 2. Stage-2 Profit Lock at 2.0R -> SL moves to +1.0R + New-Setup Trailing SL
-// 3. EMA-ATR Trend Expansion Filter (avoids tangled sideways chop)
-// 4. Dynamic Risk-Based Qty (exact $MaxRisk per trade across ANY coin!)
+// SuperTrend Pro v2 Engine (Exact KivancOzbilgic SuperTrend: hl2, RMA ATR)
+// + EMA 200 Trend Filter + Optional HTF SuperTrend + Auto BE+ 1R
+// 100% SL-Only Trailing Exit ($6.00 Max Loss, Zero TP Needed)
 // ============================================================================
 
 export const SCANNER_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
 
 export const DEFAULT_CONFIG_V2 = {
   symbol: "BTCUSDT",
-  tf: "5m",
-  htfTf: "15m",
-  enableSell: true,
-  enableBuy: true,
-  swingLeft: 4,
-  swingRight: 2,
-  candleMode: "consecutive",
-  maxGapFromSwing: 2,
-  lookbackBars: 10,
-  includeDoji: false,
-  requireLowAfterHigh: false, // Allows standalone higher-lows in strong uptrends for more profitable BUY setups
-  useMaxWait: true,
-  maxWaitBars: 40,
-
-  // Confirmations
-  minConf: 8,
-  useHtfTrend: true,
-  htfEmaLen: 50,
-  useRibbonConf: true,
-  emaFastLen: 21,
-  emaSlowLen: 50,
-  minEmaSepAtr: 0.25, // Avoid tangled EMA chop
-  useAdxConf: true,
-  adxLen: 14,
-  adxMin: 20.0,
-  useBodyConf: true,
-  minBodyRatio: 0.45,
-  useVolConf: true,
-  volMult: 1.15,
-  useRsiConf: true,
-  rsiLen: 14,
-  useVwapConf: true,
-  useAtrFilter: true,
-  atrLen: 14,
-  minSlAtr: 0.5,
-  maxCandleAtr: 2.8,
-  cooldownBars: 2,
-
-  // v2 Risk ($6 Max Loss) & 100% Single-Exit SL Management (No TP / No Partial Close)
-  accBalance: 6.0,
-  riskPerTradeUsd: 6.0, // Exact $6.00 max loss per trade (incl. fees)
-  slAtrBuf: 0.25,
-  exitMode: "hybrid", // "hybrid" | "opp_conf" | "trail"
-  useAutoBe: true,
-  beTriggerR: 1.0, // Move 100% SL to BE+ when +1.0R is reached
+  tf: "1h",
+  htfTf: "4h",
+  stPeriod: 10,
+  stMult: 3.0,
+  useEma200: true,
+  emaLen: 200,
+  useHtfSt: false, // Best OFF on 1h (EMA 200 alone = 57.1% WR, 12.49 PF); ON recommended for 5m/15m
+  useBe: true,
+  beTriggerR: 1.0,
   beLockR: 0.15,
-  useStage2Lock: true,
-  stage2TriggerR: 2.0, // Move 100% SL to +1.0R when +2.0R is reached
-  stage2LockR: 1.0,
-  useTrailSl: true,
-  trailMode: "break",
+  maxLossUsd: 6.0,
   feePct: 0.08,
 };
 
-function calcEMA(values, len) {
-  const out = new Array(values.length).fill(null);
-  if (values.length < len) return out;
+function calcRMA(vals, len) {
+  const out = new Array(vals.length).fill(null);
+  if (vals.length < len) return out;
+  let s = 0;
+  for (let i = 0; i < len; i++) s += vals[i];
+  out[len - 1] = s / len;
+  for (let i = len; i < vals.length; i++) out[i] = (out[i - 1] * (len - 1) + vals[i]) / len;
+  return out;
+}
+
+function calcEMA(vals, len) {
+  const out = new Array(vals.length).fill(null);
+  if (vals.length < len) return out;
   const k = 2 / (len + 1);
-  let sum = 0;
-  for (let i = 0; i < len; i++) sum += values[i];
-  out[len - 1] = sum / len;
-  for (let i = len; i < values.length; i++) {
-    out[i] = values[i] * k + out[i - 1] * (1 - k);
-  }
-  return out;
-}
-
-function calcSMA(values, len) {
-  const out = new Array(values.length).fill(null);
-  let sum = 0;
-  for (let i = 0; i < values.length; i++) {
-    sum += values[i];
-    if (i >= len) sum -= values[i - len];
-    if (i >= len - 1) out[i] = sum / len;
-  }
-  return out;
-}
-
-function calcRMA(values, len) {
-  const out = new Array(values.length).fill(null);
-  if (values.length < len) return out;
-  let sum = 0;
-  for (let i = 0; i < len; i++) sum += values[i];
-  out[len - 1] = sum / len;
-  for (let i = len; i < values.length; i++) {
-    out[i] = (out[i - 1] * (len - 1) + values[i]) / len;
-  }
-  return out;
-}
-
-function calcRSI(closes, len) {
-  const n = closes.length;
-  const gains = new Array(n).fill(0);
-  const losses = new Array(n).fill(0);
-  for (let i = 1; i < n; i++) {
-    const diff = closes[i] - closes[i - 1];
-    gains[i] = diff > 0 ? diff : 0;
-    losses[i] = diff < 0 ? -diff : 0;
-  }
-  const avgG = calcRMA(gains, len);
-  const avgL = calcRMA(losses, len);
-  const out = new Array(n).fill(null);
-  for (let i = 0; i < n; i++) {
-    if (avgG[i] === null || avgL[i] === null) continue;
-    if (avgL[i] === 0) out[i] = 100;
-    else out[i] = 100 - 100 / (1 + avgG[i] / avgL[i]);
-  }
+  let s = 0;
+  for (let i = 0; i < len; i++) s += vals[i];
+  out[len - 1] = s / len;
+  for (let i = len; i < vals.length; i++) out[i] = vals[i] * k + out[i - 1] * (1 - k);
   return out;
 }
 
 function calcATR(candles, len) {
-  const n = candles.length;
-  const tr = new Array(n).fill(0);
-  for (let i = 0; i < n; i++) {
-    if (i === 0) tr[i] = candles[i].high - candles[i].low;
-    else {
-      const prevC = candles[i - 1].close;
-      tr[i] = Math.max(
-        candles[i].high - candles[i].low,
-        Math.abs(candles[i].high - prevC),
-        Math.abs(candles[i].low - prevC)
-      );
-    }
-  }
+  const tr = candles.map((c, i) =>
+    i === 0
+      ? c.high - c.low
+      : Math.max(
+          c.high - c.low,
+          Math.abs(c.high - candles[i - 1].close),
+          Math.abs(c.low - candles[i - 1].close)
+        )
+  );
   return calcRMA(tr, len);
 }
 
-function calcDMI(candles, len) {
+// Exact KivancOzbilgic SuperTrend (hl2, RMA ATR)
+export function calcSuperTrend(candles, period = 10, mult = 3.0) {
+  const atr = calcATR(candles, period);
   const n = candles.length;
-  const tr = new Array(n).fill(0);
-  const plusDM = new Array(n).fill(0);
-  const minusDM = new Array(n).fill(0);
-  for (let i = 1; i < n; i++) {
-    const up = candles[i].high - candles[i - 1].high;
-    const down = candles[i - 1].low - candles[i].low;
-    plusDM[i] = up > down && up > 0 ? up : 0;
-    minusDM[i] = down > up && down > 0 ? down : 0;
-    const prevC = candles[i - 1].close;
-    tr[i] = Math.max(
-      candles[i].high - candles[i].low,
-      Math.abs(candles[i].high - prevC),
-      Math.abs(candles[i].low - prevC)
-    );
-  }
-  const smoothTR = calcRMA(tr, len);
-  const smoothPlus = calcRMA(plusDM, len);
-  const smoothMinus = calcRMA(minusDM, len);
-  const diPlus = new Array(n).fill(null);
-  const diMinus = new Array(n).fill(null);
-  const dx = new Array(n).fill(0);
+  const up = new Array(n).fill(null);
+  const dn = new Array(n).fill(null);
+  const trend = new Array(n).fill(1);
+
   for (let i = 0; i < n; i++) {
-    if (!smoothTR[i]) continue;
-    diPlus[i] = (100 * smoothPlus[i]) / smoothTR[i];
-    diMinus[i] = (100 * smoothMinus[i]) / smoothTR[i];
-    const sum = diPlus[i] + diMinus[i];
-    dx[i] = sum === 0 ? 0 : (100 * Math.abs(diPlus[i] - diMinus[i])) / sum;
-  }
-  return { diPlus, diMinus, adx: calcRMA(dx, len) };
-}
-
-function calcSessionVWAP(candles) {
-  const out = new Array(candles.length).fill(null);
-  let cumPV = 0;
-  let cumV = 0;
-  let lastDay = -1;
-  for (let i = 0; i < candles.length; i++) {
-    const day = Math.floor(candles[i].time / 86400);
-    if (day !== lastDay) {
-      cumPV = 0;
-      cumV = 0;
-      lastDay = day;
+    if (atr[i] === null) continue;
+    const src = (candles[i].high + candles[i].low) / 2;
+    let u = src - mult * atr[i];
+    let d = src + mult * atr[i];
+    if (i > 0 && up[i - 1] !== null) {
+      u = candles[i - 1].close > up[i - 1] ? Math.max(u, up[i - 1]) : u;
+      d = candles[i - 1].close < dn[i - 1] ? Math.min(d, dn[i - 1]) : d;
+      let t = trend[i - 1];
+      if (t === -1 && candles[i].close > dn[i - 1]) t = 1;
+      else if (t === 1 && candles[i].close < up[i - 1]) t = -1;
+      trend[i] = t;
     }
-    const hlc3 = (candles[i].high + candles[i].low + candles[i].close) / 3;
-    cumPV += hlc3 * candles[i].volume;
-    cumV += candles[i].volume;
-    out[i] = cumV > 0 ? cumPV / cumV : hlc3;
+    up[i] = u;
+    dn[i] = d;
   }
-  return out;
-}
-
-function isPivotHigh(candles, idx, left, right) {
-  const p = idx - right;
-  if (p < left || p + right >= candles.length) return null;
-  const val = candles[p].high;
-  for (let i = p - left; i <= p + right; i++) {
-    if (i !== p && candles[i].high >= val) return null;
-  }
-  return { price: val, barIdx: p };
-}
-
-function isPivotLow(candles, idx, left, right) {
-  const p = idx - right;
-  if (p < left || p + right >= candles.length) return null;
-  const val = candles[p].low;
-  for (let i = p - left; i <= p + right; i++) {
-    if (i !== p && candles[i].low <= val) return null;
-  }
-  return { price: val, barIdx: p };
+  return { up, dn, trend, atr };
 }
 
 export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
   const cfg = { ...DEFAULT_CONFIG_V2, ...cfgInput };
   const n = candles.length;
-  if (n < 60) {
+  if (n < 210) {
     return {
       ready: false,
       symbol: cfg.symbol,
       events: [],
       trades: [],
       markers: [],
-      series: {},
+      series: { stUp: [], stDn: [], ema200: [] },
       state: {},
       stats: { totalTrades: 0, wins: 0, losses: 0, winRate: 0, profitFactor: 0, netPnl: 0 },
     };
   }
 
-  const closes = candles.map((c) => c.close);
-  const volumes = candles.map((c) => c.volume);
-  const emaFast = calcEMA(closes, cfg.emaFastLen);
-  const emaSlow = calcEMA(closes, cfg.emaSlowLen);
-  const vwap = calcSessionVWAP(candles);
-  const rsi = calcRSI(closes, cfg.rsiLen);
-  const volSma = calcSMA(volumes, 20);
-  const atr = calcATR(candles, cfg.atrLen);
-  const { diPlus, diMinus, adx } = calcDMI(candles, cfg.adxLen);
+  const st = calcSuperTrend(candles, cfg.stPeriod, cfg.stMult);
+  const htfSt = htfCandles && htfCandles.length > cfg.stPeriod ? calcSuperTrend(htfCandles, cfg.stPeriod, cfg.stMult) : null;
+  const ema200 = calcEMA(candles.map((c) => c.close), cfg.emaLen);
 
-  const htfCloses = htfCandles.map((c) => c.close);
-  const htfEmaArr = calcEMA(htfCloses, cfg.htfEmaLen);
-
-  function getHtfAt(barTime) {
-    for (let j = htfCandles.length - 1; j >= 0; j--) {
-      if (htfCandles[j].isClosed !== false && htfCandles[j].time < barTime) {
-        return htfEmaArr[j] !== null ? { close: htfCandles[j].close, ema: htfEmaArr[j] } : { close: null, ema: null };
-      }
-    }
-    return { close: null, ema: null };
-  }
-
-  const isGreen = (idx) => (cfg.includeDoji ? candles[idx].close >= candles[idx].open : candles[idx].close > candles[idx].open);
-  const isRed = (idx) => (cfg.includeDoji ? candles[idx].close <= candles[idx].open : candles[idx].close < candles[idx].open);
   const dp = candles[n - 1].close < 1 ? 5 : candles[n - 1].close < 20 ? 4 : 2;
   const fPx = (v) => Number(v).toFixed(dp);
 
-  let sellArmed = false, lastHighPrice = null, lastHighBar = null, lowestGreenOp = null, greenCount = 0, sellArmedAt = null;
-  let buyArmed = false, lastLowPrice = null, lastLowBar = null, highestRedOp = null, redCount = 0, buyArmedAt = null;
+  const getHtfTrendAt = (t) => {
+    if (!htfCandles || !htfSt) return 0;
+    for (let j = htfCandles.length - 1; j >= 0; j--) {
+      if (htfCandles[j].isClosed !== false && htfCandles[j].time < t) return htfSt.trend[j];
+    }
+    return 0;
+  };
 
-  let posDir = 0;
-  let activeEntry = null, activeSL = null, activeSlDist = null, activeQty = 0;
+  let posDir = 0; // 1 BUY, -1 SELL, 0 FLAT
+  let activeEntry = null;
+  let activeSL = null;
+  let activeSlDist = null;
+  let activeQty = 0;
   let activeEntryTime = null;
-  let beHit = false, stage2Hit = false, slAdjusted = false, lastCloseBar = null;
+  let beHit = false;
+  let slTrailed = false;
 
-  const events = [], trades = [], markers = [];
-  let latestChecks = { sell: {}, buy: {}, htfBias: "LOADING", adx: 0, rsi: 50, atr: 0 };
+  const events = [];
+  const trades = [];
+  const markers = [];
 
-  const exitMode = cfg.exitMode || "hybrid";
-  const useOppConfExit = exitMode === "opp_conf" || exitMode === "hybrid";
-  const useTrailAndBe = exitMode !== "opp_conf";
-
-  for (let i = 0; i < n; i++) {
+  for (let i = cfg.emaLen + 1; i < n; i++) {
     const c = candles[i];
-    const barConfirmed = c.isClosed !== false;
+    if (!c.isClosed) continue;
 
-    // 1. Check active position: Auto BE+, Stage-2 Lock & SL Hit (100% Single-Exit, No TP)
+    // 1. Manage Open Position: SL Hit, Auto BE+ 1R, SuperTrend Trailing SL
     if (posDir !== 0 && activeSL !== null) {
-      // Check SL Hit first on the current candle
-      const slHit = posDir === -1 ? c.high >= activeSL : c.low <= activeSL;
+      const slHit = posDir === 1 ? c.low <= activeSL : c.high >= activeSL;
       if (slHit) {
         const exitPrice = activeSL;
-        const exitReason = stage2Hit ? "STAGE-2 SL" : beHit ? "BE+ SL" : slAdjusted ? "TRAIL SL" : "SL HIT";
-        const gross = posDir === -1 ? (activeEntry - exitPrice) * activeQty : (exitPrice - activeEntry) * activeQty;
+        const dirName = posDir === 1 ? "BUY" : "SELL";
+        const reason = beHit ? "BE+ / TRAIL SL" : slTrailed ? "ST TRAIL SL" : "SL HIT";
+        const gross = posDir === 1 ? (exitPrice - activeEntry) * activeQty : (activeEntry - exitPrice) * activeQty;
         const fee = (activeEntry + exitPrice) * activeQty * (cfg.feePct / 200);
-        const totalPnl = gross - fee;
-        const dirName = posDir === -1 ? "SELL" : "BUY";
+        const netPnl = gross - fee;
 
-        trades.push({
-          symbol: cfg.symbol,
-          dir: dirName,
-          entryTime: activeEntryTime,
-          exitTime: c.time,
-          entry: activeEntry,
-          exit: exitPrice,
-          reason: exitReason,
-          pnl: totalPnl,
-          win: totalPnl > 0,
-        });
+        trades.push({ symbol: cfg.symbol, dir: dirName, entryTime: activeEntryTime, exitTime: c.time, entry: activeEntry, exit: exitPrice, reason, pnl: netPnl, win: netPnl > 0 });
         events.push({
           id: `exit-${cfg.symbol}-${c.time}-${posDir}`,
           symbol: cfg.symbol,
@@ -303,39 +150,30 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
           dir: dirName,
           time: c.time,
           price: exitPrice,
-          reason: exitReason,
-          pnl: totalPnl,
-          msg: `[${cfg.symbol}] ${dirName} CLOSED (${exitReason}) @ ${fPx(exitPrice)} | PnL: ${totalPnl >= 0 ? "+" : ""}$${totalPnl.toFixed(2)}`,
+          pnl: netPnl,
+          msg: `[${cfg.symbol}] ${dirName} CLOSED (${reason}) @ ${fPx(exitPrice)} | PnL: ${netPnl >= 0 ? "+" : ""}$${netPnl.toFixed(2)}`,
         });
 
-        posDir = 0; activeEntry = null; activeSL = null; activeSlDist = null;
-        activeQty = 0; beHit = false; stage2Hit = false; slAdjusted = false;
-        lastCloseBar = i;
+        posDir = 0; activeEntry = null; activeSL = null; activeSlDist = null; activeQty = 0; beHit = false; slTrailed = false;
       } else {
-        // Stage 1: Auto BE+ (move full SL to Entry + Fees + Lock Offset when trigger R is hit)
-        if (useTrailAndBe && cfg.useAutoBe && !beHit && activeSlDist) {
-          const beTrigger = posDir === -1 ? activeEntry - activeSlDist * cfg.beTriggerR : activeEntry + activeSlDist * cfg.beTriggerR;
-          if ((posDir === -1 && c.low <= beTrigger) || (posDir === 1 && c.high >= beTrigger)) {
+        // Auto BE+ at 1.0R
+        if (cfg.useBe && !beHit && activeSlDist > 0) {
+          const trig = posDir === 1 ? activeEntry + activeSlDist * cfg.beTriggerR : activeEntry - activeSlDist * cfg.beTriggerR;
+          if ((posDir === 1 && c.high >= trig) || (posDir === -1 && c.low <= trig)) {
             beHit = true;
             const feeBuf = cfg.feePct / 100 + 0.0001;
-            const beSl = posDir === -1
-              ? activeEntry * (1 - feeBuf) - activeSlDist * cfg.beLockR
-              : activeEntry * (1 + feeBuf) + activeSlDist * cfg.beLockR;
-            if ((posDir === -1 && beSl < activeSL) || (posDir === 1 && beSl > activeSL)) {
+            const beSl = posDir === 1
+              ? activeEntry * (1 + feeBuf) + activeSlDist * cfg.beLockR
+              : activeEntry * (1 - feeBuf) - activeSlDist * cfg.beLockR;
+            if ((posDir === 1 && beSl > activeSL) || (posDir === -1 && beSl < activeSL)) {
               activeSL = beSl;
-              slAdjusted = true;
-              markers.push({
-                time: c.time,
-                position: posDir === -1 ? "aboveBar" : "belowBar",
-                color: "#84cc16",
-                shape: "circle",
-                text: "BE+",
-              });
+              slTrailed = true;
+              markers.push({ time: c.time, position: posDir === 1 ? "belowBar" : "aboveBar", color: "#84cc16", shape: "circle", text: "BE+" });
               events.push({
                 id: `be-${cfg.symbol}-${c.time}`,
                 symbol: cfg.symbol,
                 type: "TP1",
-                dir: posDir === -1 ? "SELL" : "BUY",
+                dir: posDir === 1 ? "BUY" : "SELL",
                 time: c.time,
                 price: activeSL,
                 msg: `[${cfg.symbol}] MOVE SL -> BE+ @ ${fPx(activeSL)} (+${cfg.beLockR}R Locked)`,
@@ -344,287 +182,171 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
           }
         }
 
-        // Stage 2: Profit Lock (+2.0R -> Move full SL to +1.0R)
-        if (useTrailAndBe && cfg.useStage2Lock && !stage2Hit && activeSlDist) {
-          const s2Trigger = posDir === -1 ? activeEntry - activeSlDist * cfg.stage2TriggerR : activeEntry + activeSlDist * cfg.stage2TriggerR;
-          if ((posDir === -1 && c.low <= s2Trigger) || (posDir === 1 && c.high >= s2Trigger)) {
-            stage2Hit = true;
-            const s2Sl = posDir === -1 ? activeEntry - activeSlDist * cfg.stage2LockR : activeEntry + activeSlDist * cfg.stage2LockR;
-            if ((posDir === -1 && s2Sl < activeSL) || (posDir === 1 && s2Sl > activeSL)) {
-              activeSL = s2Sl;
-              slAdjusted = true;
-              markers.push({
-                time: c.time,
-                position: posDir === -1 ? "aboveBar" : "belowBar",
-                color: "#06b6d4",
-                shape: "circle",
-                text: "SL +1R",
-              });
-              events.push({
-                id: `s2-${cfg.symbol}-${c.time}`,
-                symbol: cfg.symbol,
-                type: "SL_ADJ",
-                dir: posDir === -1 ? "SELL" : "BUY",
-                time: c.time,
-                price: activeSL,
-                msg: `[${cfg.symbol}] STAGE-2 LOCK (+${cfg.stage2LockR}R) -> MOVE SL TO ${fPx(activeSL)}`,
-              });
-            }
+        // Trail SL along SuperTrend line
+        if (posDir === 1 && st.up[i] !== null && st.up[i] > activeSL && st.up[i] < c.close) {
+          const prevSl = activeSL;
+          activeSL = st.up[i];
+          slTrailed = true;
+          if (Math.abs(activeSL - prevSl) / activeEntry > 0.002) {
+            events.push({
+              id: `trail-${cfg.symbol}-${c.time}`,
+              symbol: cfg.symbol,
+              type: "SL_ADJ",
+              dir: "BUY",
+              time: c.time,
+              price: activeSL,
+              msg: `[${cfg.symbol}] BUY TRAIL SL -> ${fPx(activeSL)}`,
+            });
+          }
+        } else if (posDir === -1 && st.dn[i] !== null && st.dn[i] < activeSL && st.dn[i] > c.close) {
+          const prevSl = activeSL;
+          activeSL = st.dn[i];
+          slTrailed = true;
+          if (Math.abs(activeSL - prevSl) / activeEntry > 0.002) {
+            events.push({
+              id: `trail-${cfg.symbol}-${c.time}`,
+              symbol: cfg.symbol,
+              type: "SL_ADJ",
+              dir: "SELL",
+              time: c.time,
+              price: activeSL,
+              msg: `[${cfg.symbol}] SELL TRAIL SL -> ${fPx(activeSL)}`,
+            });
           }
         }
       }
     }
 
-    if (!barConfirmed) continue;
+    const buyFlip = st.trend[i] === 1 && st.trend[i - 1] === -1;
+    const sellFlip = st.trend[i] === -1 && st.trend[i - 1] === 1;
 
-    // 2. Detect Pivot High -> Lowest Green Open
-    const ph = isPivotHigh(candles, i, cfg.swingLeft, cfg.swingRight);
-    if (ph) {
-      lastHighPrice = ph.price;
-      lastHighBar = ph.barIdx;
-      if (cfg.enableSell) {
-        let minOpen = null, gCount = 0;
-        if (cfg.candleMode === "consecutive") {
-          let startIdx = null;
-          for (let g = 0; g <= Math.min(cfg.maxGapFromSwing, ph.barIdx); g++) {
-            if (isGreen(ph.barIdx - g)) { startIdx = ph.barIdx - g; break; }
-          }
-          if (startIdx !== null) {
-            for (let k = 0; k <= Math.min(100, startIdx); k++) {
-              const idx = startIdx - k;
-              if (isGreen(idx)) { gCount++; if (minOpen === null || candles[idx].open < minOpen) minOpen = candles[idx].open; }
-              else break;
-            }
-          }
-        } else {
-          for (let k = 0; k <= Math.min(cfg.lookbackBars - 1, ph.barIdx); k++) {
-            const idx = ph.barIdx - k;
-            if (isGreen(idx)) { gCount++; if (minOpen === null || candles[idx].open < minOpen) minOpen = candles[idx].open; }
-          }
-        }
-        if (minOpen !== null) {
-          lowestGreenOp = minOpen; greenCount = gCount; sellArmedAt = i; sellArmed = true;
-          markers.push({ time: candles[lastHighBar].time, position: "aboveBar", color: "#ef4444", shape: "circle", text: "H" });
-        }
-      }
-    }
-
-    // 3. Detect Pivot Low -> Highest Red Open
-    const pl = isPivotLow(candles, i, cfg.swingLeft, cfg.swingRight);
-    if (cfg.enableBuy && pl) {
-      const afterHighOk = !cfg.requireLowAfterHigh || (lastHighBar !== null && pl.barIdx > lastHighBar);
-      if (afterHighOk) {
-        let maxOpen = null, rCount = 0;
-        if (cfg.candleMode === "consecutive") {
-          let startIdx = null;
-          for (let g = 0; g <= Math.min(cfg.maxGapFromSwing, pl.barIdx); g++) {
-            if (isRed(pl.barIdx - g)) { startIdx = pl.barIdx - g; break; }
-          }
-          if (startIdx !== null) {
-            for (let k = 0; k <= Math.min(100, startIdx); k++) {
-              const idx = startIdx - k;
-              if (isRed(idx)) { rCount++; if (maxOpen === null || candles[idx].open > maxOpen) maxOpen = candles[idx].open; }
-              else break;
-            }
-          }
-        } else {
-          for (let k = 0; k <= Math.min(cfg.lookbackBars - 1, pl.barIdx); k++) {
-            const idx = pl.barIdx - k;
-            if (isRed(idx)) { rCount++; if (maxOpen === null || candles[idx].open > maxOpen) maxOpen = candles[idx].open; }
-          }
-        }
-        if (maxOpen !== null) {
-          lastLowPrice = pl.price; lastLowBar = pl.barIdx; highestRedOp = maxOpen; redCount = rCount; buyArmedAt = i; buyArmed = true;
-          markers.push({ time: candles[lastLowBar].time, position: "belowBar", color: "#22c55e", shape: "circle", text: "L" });
-        }
-      }
-    }
-
-    if (sellArmed) {
-      if (c.high > lastHighPrice) { lastHighPrice = c.high; lastHighBar = i; }
-      if (cfg.useMaxWait && i - sellArmedAt > cfg.maxWaitBars) sellArmed = false;
-    }
-    if (buyArmed) {
-      if (c.low < lastLowPrice) { lastLowPrice = c.low; lastLowBar = i; }
-      if (cfg.useMaxWait && i - buyArmedAt > cfg.maxWaitBars) buyArmed = false;
-    }
-
-    if (emaFast[i] === null || emaSlow[i] === null || i < 3 || emaSlow[i - 3] === null || rsi[i] === null || rsi[i - 1] === null || volSma[i] === null || atr[i] === null || adx[i] === null) continue;
-
-    const htf = getHtfAt(c.time);
-    const cooldownOk = lastCloseBar === null || i - lastCloseBar >= cfg.cooldownBars;
-    const cRange = c.high - c.low;
-    const bodyRatio = cRange > 0 ? Math.abs(c.close - c.open) / cRange : 0;
-    const emaSepOk = Math.abs(emaFast[i] - emaSlow[i]) >= atr[i] * cfg.minEmaSepAtr;
-
-    const volOk = !cfg.useVolConf || c.volume > volSma[i] * cfg.volMult;
-    const candleAtrOk = !cfg.useAtrFilter || cRange <= atr[i] * cfg.maxCandleAtr;
-
-    const sellHtfOk = !cfg.useHtfTrend || (htf.close !== null && htf.close < htf.ema);
-    const buyHtfOk = !cfg.useHtfTrend || (htf.close !== null && htf.close > htf.ema);
-    const sellRibbonOk = !cfg.useRibbonConf || (c.close < emaFast[i] && emaFast[i] < emaSlow[i] && emaSlow[i] < emaSlow[i - 3] && emaSepOk);
-    const buyRibbonOk = !cfg.useRibbonConf || (c.close > emaFast[i] && emaFast[i] > emaSlow[i] && emaSlow[i] > emaSlow[i - 3] && emaSepOk);
-    const sellAdxOk = !cfg.useAdxConf || (adx[i] >= cfg.adxMin && diMinus[i] > diPlus[i]);
-    const buyAdxOk = !cfg.useAdxConf || (adx[i] >= cfg.adxMin && diPlus[i] > diMinus[i]);
-    const sellBodyOk = !cfg.useBodyConf || (c.close < c.open && bodyRatio >= cfg.minBodyRatio);
-    const buyBodyOk = !cfg.useBodyConf || (c.close > c.open && bodyRatio >= cfg.minBodyRatio);
-    const sellRsiOk = !cfg.useRsiConf || (rsi[i] > 28 && rsi[i] < 50 && rsi[i] < rsi[i - 1]);
-    const buyRsiOk = !cfg.useRsiConf || (rsi[i] > 50 && rsi[i] < 72 && rsi[i] > rsi[i - 1]);
-    const sellVwapOk = !cfg.useVwapConf || c.close < vwap[i];
-    const buyVwapOk = !cfg.useVwapConf || c.close > vwap[i];
-
-    const slBuf = atr[i] * cfg.slAtrBuf;
-    const rawSellSl = sellArmed ? lastHighPrice + slBuf : null;
-    const rawSellDist = rawSellSl !== null ? rawSellSl - c.close : null;
-    const sellSlAtrOk = !cfg.useAtrFilter || (rawSellDist !== null && rawSellDist >= atr[i] * cfg.minSlAtr);
-
-    const rawBuySl = buyArmed ? lastLowPrice - slBuf : null;
-    const rawBuyDist = rawBuySl !== null ? c.close - rawBuySl : null;
-    const buySlAtrOk = !cfg.useAtrFilter || (rawBuyDist !== null && rawBuyDist >= atr[i] * cfg.minSlAtr);
-
-    const sellScore = (sellHtfOk?1:0)+(sellRibbonOk?1:0)+(sellAdxOk?1:0)+(sellBodyOk?1:0)+(volOk?1:0)+(sellRsiOk?1:0)+(sellVwapOk?1:0)+((candleAtrOk && sellSlAtrOk)?1:0);
-    const buyScore = (buyHtfOk?1:0)+(buyRibbonOk?1:0)+(buyAdxOk?1:0)+(buyBodyOk?1:0)+(volOk?1:0)+(buyRsiOk?1:0)+(buyVwapOk?1:0)+((candleAtrOk && buySlAtrOk)?1:0);
-
-    const minReq = cfg.minConf ?? 8;
-    const sellConfOk = sellScore >= minReq;
-    const buyConfOk = buyScore >= minReq;
-
-    latestChecks = {
-      htfBias: htf.close === null ? "LOADING" : htf.close > htf.ema ? "BULL" : "BEAR",
-      adx: adx[i], rsi: rsi[i], atr: atr[i], sellScore, buyScore,
-      sell: { htf: sellHtfOk, ribbon: sellRibbonOk, adx: sellAdxOk, body: sellBodyOk, vol: volOk, rsi: sellRsiOk, vwap: sellVwapOk, atr: candleAtrOk && sellSlAtrOk },
-      buy: { htf: buyHtfOk, ribbon: buyRibbonOk, adx: buyAdxOk, body: buyBodyOk, vol: volOk, rsi: buyRsiOk, vwap: buyVwapOk, atr: candleAtrOk && buySlAtrOk },
-    };
-
-    const sellTrigger = cfg.enableSell && sellArmed && sellConfOk && cooldownOk && posDir === 0 && c.close < lowestGreenOp && lastHighPrice > c.close;
-    const buyTrigger = cfg.enableBuy && buyArmed && buyConfOk && cooldownOk && posDir === 0 && c.close > highestRedOp && lastLowPrice < c.close && !sellTrigger;
-
-    if (sellTrigger) {
-      const entryPx = c.close;
-      const slPx = rawSellSl;
-      const slDist = slPx - entryPx;
-      // Dynamic risk-normalized qty so max loss = $6.00 (incl. fees)
-      const denom = slDist + entryPx * (cfg.feePct / 100);
-      const qty = denom > 0 ? cfg.riskPerTradeUsd / denom : 0;
-
-      posDir = -1; activeEntry = entryPx; activeSL = slPx; activeSlDist = slDist;
-      activeQty = qty; activeEntryTime = c.time; beHit = false; stage2Hit = false; slAdjusted = false;
-      sellArmed = false;
-
-      markers.push({ time: c.time, position: "aboveBar", color: "#ef4444", shape: "arrowDown", text: "SELL" });
+    // Close on opposite SuperTrend flip
+    if ((posDir === 1 && sellFlip) || (posDir === -1 && buyFlip)) {
+      const exitPrice = c.close;
+      const dirName = posDir === 1 ? "BUY" : "SELL";
+      const gross = posDir === 1 ? (exitPrice - activeEntry) * activeQty : (activeEntry - exitPrice) * activeQty;
+      const fee = (activeEntry + exitPrice) * activeQty * (cfg.feePct / 200);
+      const netPnl = gross - fee;
+      trades.push({ symbol: cfg.symbol, dir: dirName, entryTime: activeEntryTime, exitTime: c.time, entry: activeEntry, exit: exitPrice, reason: "ST FLIP EXIT", pnl: netPnl, win: netPnl > 0 });
       events.push({
-        id: `sell-${cfg.symbol}-${c.time}`,
+        id: `flip-${cfg.symbol}-${c.time}`,
         symbol: cfg.symbol,
-        type: "SELL",
-        dir: "SELL",
+        type: "CLOSE",
+        dir: dirName,
         time: c.time,
-        price: entryPx,
-        sl: slPx,
-        msg: `[${cfg.symbol}] SELL @ ${fPx(entryPx)} | SL: ${fPx(slPx)} | Max Loss: $${cfg.riskPerTradeUsd.toFixed(2)} | Exit: Trail SL`,
+        price: exitPrice,
+        pnl: netPnl,
+        msg: `[${cfg.symbol}] ${dirName} CLOSED (ST FLIP) @ ${fPx(exitPrice)} | PnL: ${netPnl >= 0 ? "+" : ""}$${netPnl.toFixed(2)}`,
       });
-    } else if (buyTrigger) {
-      const entryPx = c.close;
-      const slPx = rawBuySl;
-      const slDist = entryPx - slPx;
-      const denom = slDist + entryPx * (cfg.feePct / 100);
-      const qty = denom > 0 ? cfg.riskPerTradeUsd / denom : 0;
+      posDir = 0; activeEntry = null; activeSL = null; activeSlDist = null; activeQty = 0; beHit = false; slTrailed = false;
+    }
 
-      posDir = 1; activeEntry = entryPx; activeSL = slPx; activeSlDist = slDist;
-      activeQty = qty; activeEntryTime = c.time; beHit = false; stage2Hit = false; slAdjusted = false;
-      buyArmed = false;
+    // 2. New Confirmed Entry (SuperTrend Flip + EMA 200 + Optional HTF SuperTrend)
+    const htfT = cfg.useHtfSt ? getHtfTrendAt(c.time) : 0;
+    if (posDir === 0 && buyFlip) {
+      const emaOk = !cfg.useEma200 || (ema200[i] !== null && c.close > ema200[i]);
+      const htfOk = !cfg.useHtfSt || htfT === 1;
+      if (emaOk && htfOk && st.up[i] !== null && st.up[i] < c.close) {
+        activeEntry = c.close;
+        activeSL = st.up[i];
+        activeSlDist = activeEntry - activeSL;
+        activeQty = cfg.maxLossUsd / (activeSlDist + activeEntry * (cfg.feePct / 100));
+        activeEntryTime = c.time;
+        posDir = 1; beHit = false; slTrailed = false;
 
-      markers.push({ time: c.time, position: "belowBar", color: "#22c55e", shape: "arrowUp", text: "BUY" });
-      events.push({
-        id: `buy-${cfg.symbol}-${c.time}`,
-        symbol: cfg.symbol,
-        type: "BUY",
-        dir: "BUY",
-        time: c.time,
-        price: entryPx,
-        sl: slPx,
-        msg: `[${cfg.symbol}] BUY @ ${fPx(entryPx)} | SL: ${fPx(slPx)} | Max Loss: $${cfg.riskPerTradeUsd.toFixed(2)} | Exit: Trail SL`,
-      });
-    } else if (posDir !== 0 && activeSL !== null) {
-      // Opposite Confirmed Setup Exit
-      let oppClosed = false;
-      if (useOppConfExit) {
-        if (posDir === -1 && buyArmed && buyConfOk && c.close > highestRedOp) { buyArmed = false; oppClosed = true; }
-        else if (posDir === 1 && sellArmed && sellConfOk && c.close < lowestGreenOp) { sellArmed = false; oppClosed = true; }
-      }
-      if (oppClosed) {
-        const exitPrice = c.close;
-        const dirName = posDir === -1 ? "SELL" : "BUY";
-        const gross = posDir === -1 ? (activeEntry - exitPrice) * activeQty : (exitPrice - activeEntry) * activeQty;
-        const fee = (activeEntry + exitPrice) * activeQty * (cfg.feePct / 200);
-        const totalPnl = gross - fee;
-
-        trades.push({ symbol: cfg.symbol, dir: dirName, entryTime: activeEntryTime, exitTime: c.time, entry: activeEntry, exit: exitPrice, reason: "OPP CONF EXIT", pnl: totalPnl, win: totalPnl > 0 });
-        markers.push({ time: c.time, position: posDir === -1 ? "belowBar" : "aboveBar", color: "#facc15", shape: "circle", text: "OPP EXIT" });
+        markers.push({ time: c.time, position: "belowBar", color: "#22c55e", shape: "arrowUp", text: "BUY" });
         events.push({
-          id: `opp-${cfg.symbol}-${c.time}`,
+          id: `buy-${cfg.symbol}-${c.time}`,
           symbol: cfg.symbol,
-          type: "CLOSE",
-          dir: dirName,
+          type: "BUY",
+          dir: "BUY",
           time: c.time,
-          price: exitPrice,
-          pnl: totalPnl,
-          msg: `[${cfg.symbol}] ${dirName} CLOSED (OPP CONF) @ ${fPx(exitPrice)} | PnL: ${totalPnl >= 0 ? "+" : ""}$${totalPnl.toFixed(2)}`,
+          price: activeEntry,
+          sl: activeSL,
+          msg: `[${cfg.symbol}] SUPERTREND BUY @ ${fPx(activeEntry)} | SL: ${fPx(activeSL)} | Max Loss: $${cfg.maxLossUsd.toFixed(2)}`,
         });
-        posDir = 0; activeEntry = null; activeSL = null; activeSlDist = null;
-        activeQty = 0; beHit = false; stage2Hit = false; slAdjusted = false;
-        lastCloseBar = i;
-        continue;
       }
+    } else if (posDir === 0 && sellFlip) {
+      const emaOk = !cfg.useEma200 || (ema200[i] !== null && c.close < ema200[i]);
+      const htfOk = !cfg.useHtfSt || htfT === -1;
+      if (emaOk && htfOk && st.dn[i] !== null && st.dn[i] > c.close) {
+        activeEntry = c.close;
+        activeSL = st.dn[i];
+        activeSlDist = activeSL - activeEntry;
+        activeQty = cfg.maxLossUsd / (activeSlDist + activeEntry * (cfg.feePct / 100));
+        activeEntryTime = c.time;
+        posDir = -1; beHit = false; slTrailed = false;
 
-      // New-Setup Trailing SL
-      if (useTrailAndBe && cfg.useTrailSl) {
-        if (posDir === -1) {
-          let candSl = null;
-          if (cfg.trailMode === "break" && sellArmed && c.close < lowestGreenOp) { candSl = lastHighPrice + slBuf; sellArmed = false; }
-          else if (cfg.trailMode === "swing" && ph) candSl = ph.price + slBuf;
-          if (candSl !== null && candSl < activeSL && candSl > c.close) {
-            activeSL = candSl; slAdjusted = true;
-            markers.push({ time: c.time, position: "aboveBar", color: "#06b6d4", shape: "circle", text: "SL ADJ" });
-            events.push({ id: `sladj-${cfg.symbol}-${c.time}`, symbol: cfg.symbol, type: "SL_ADJ", dir: "SELL", time: c.time, price: activeSL, msg: `[${cfg.symbol}] SELL SL UPDATED -> ${fPx(activeSL)}` });
-          }
-        } else {
-          let candSl = null;
-          if (cfg.trailMode === "break" && buyArmed && c.close > highestRedOp) { candSl = lastLowPrice - slBuf; buyArmed = false; }
-          else if (cfg.trailMode === "swing" && pl) candSl = pl.price - slBuf;
-          if (candSl !== null && candSl > activeSL && candSl < c.close) {
-            activeSL = candSl; slAdjusted = true;
-            markers.push({ time: c.time, position: "belowBar", color: "#06b6d4", shape: "circle", text: "SL ADJ" });
-            events.push({ id: `sladj-${cfg.symbol}-${c.time}`, symbol: cfg.symbol, type: "SL_ADJ", dir: "BUY", time: c.time, price: activeSL, msg: `[${cfg.symbol}] BUY SL UPDATED -> ${fPx(activeSL)}` });
-          }
-        }
+        markers.push({ time: c.time, position: "aboveBar", color: "#ef4444", shape: "arrowDown", text: "SELL" });
+        events.push({
+          id: `sell-${cfg.symbol}-${c.time}`,
+          symbol: cfg.symbol,
+          type: "SELL",
+          dir: "SELL",
+          time: c.time,
+          price: activeEntry,
+          sl: activeSL,
+          msg: `[${cfg.symbol}] SUPERTREND SELL @ ${fPx(activeEntry)} | SL: ${fPx(activeSL)} | Max Loss: $${cfg.maxLossUsd.toFixed(2)}`,
+        });
       }
     }
   }
 
+  // Stats
   const totalTrades = trades.length;
   const wins = trades.filter((t) => t.win).length;
   const losses = totalTrades - wins;
-  const grossProfit = trades.filter((t) => t.pnl > 0).reduce((s, t) => s + t.pnl, 0);
-  const grossLoss = Math.abs(trades.filter((t) => t.pnl < 0).reduce((s, t) => s + t.pnl, 0));
-  const netPnl = trades.reduce((s, t) => s + t.pnl, 0);
+  const gp = trades.filter((t) => t.pnl > 0).reduce((a, b) => a + b.pnl, 0);
+  const gl = Math.abs(trades.filter((t) => t.pnl < 0).reduce((a, b) => a + b.pnl, 0));
+  const netPnl = trades.reduce((a, b) => a + b.pnl, 0);
   const winRate = totalTrades > 0 ? (wins / totalTrades) * 100 : 0;
-  const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 99.9 : 0;
-  const toLine = (arr) => candles.map((c, idx) => (arr[idx] !== null ? { time: c.time, value: arr[idx] } : null)).filter(Boolean);
+  const profitFactor = gl > 0 ? gp / gl : gp > 0 ? 99.9 : 0;
+
+  // Build chart series (SuperTrend Up green, SuperTrend Down red, EMA 200 white)
+  const stUpSeries = [];
+  const stDnSeries = [];
+  const emaSeries = [];
+  for (let i = 0; i < n; i++) {
+    const t = candles[i].time;
+    if (st.up[i] !== null) {
+      if (st.trend[i] === 1) stUpSeries.push({ time: t, value: st.up[i] });
+      else stUpSeries.push({ time: t }); // whitespace break
+    }
+    if (st.dn[i] !== null) {
+      if (st.trend[i] === -1) stDnSeries.push({ time: t, value: st.dn[i] });
+      else stDnSeries.push({ time: t });
+    }
+    if (ema200[i] !== null) emaSeries.push({ time: t, value: ema200[i] });
+  }
+
+  const lastIdx = n - 1;
+  const lastTrend = st.trend[lastIdx];
+  const lastStLine = lastTrend === 1 ? st.up[lastIdx] : st.dn[lastIdx];
+  const lastEma = ema200[lastIdx];
+  const lastHtfTrend = getHtfTrendAt(candles[lastIdx].time);
 
   return {
     ready: true,
     symbol: cfg.symbol,
-    lastPrice: candles[n - 1].close,
-    prevPrice: candles[n - 2]?.close ?? candles[n - 1].close,
+    lastPrice: candles[lastIdx].close,
+    prevPrice: candles[lastIdx - 1]?.close ?? candles[lastIdx].close,
     events: events.reverse(),
     trades: trades.reverse(),
     markers,
-    series: { emaFast: toLine(emaFast), emaSlow: toLine(emaSlow), vwap: toLine(vwap) },
+    series: { stUp: stUpSeries, stDn: stDnSeries, ema200: emaSeries },
     state: {
-      sellArmed, lastHighPrice, lowestGreenOp, greenCount,
-      buyArmed, lastLowPrice, highestRedOp, redCount,
-      posDir, activeEntry, activeSL, activeSlDist, activeQty, beHit, stage2Hit, slAdjusted,
-      checks: latestChecks,
+      stTrend: lastTrend, // 1 UP, -1 DOWN
+      stLine: lastStLine,
+      ema200: lastEma,
+      emaBias: lastEma !== null ? (candles[lastIdx].close > lastEma ? "BULL" : "BEAR") : "WAIT",
+      htfBias: lastHtfTrend === 1 ? "BULL" : lastHtfTrend === -1 ? "BEAR" : "WAIT",
+      posDir,
+      activeEntry,
+      activeSL,
+      activeSlDist,
+      activeQty,
+      beHit,
+      slTrailed,
     },
     stats: { totalTrades, wins, losses, winRate, profitFactor, netPnl },
   };

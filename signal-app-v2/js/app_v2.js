@@ -2,16 +2,18 @@ import { MultiCoinBinanceFeed } from "./binance_multi.js";
 import { DEFAULT_CONFIG_V2, SCANNER_SYMBOLS, runStrategyV2 } from "./strategy_v2.js";
 import { alerts } from "./alerts.js";
 
+const STORAGE_KEY = "st_v2_config";
+
 function loadConfig() {
   try {
-    return { ...DEFAULT_CONFIG_V2, ...JSON.parse(localStorage.getItem("hl_v2_config_s6") || "{}") };
+    return { ...DEFAULT_CONFIG_V2, ...JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}") };
   } catch {
     return { ...DEFAULT_CONFIG_V2 };
   }
 }
 
 let config = loadConfig();
-let refreshSec = Number(localStorage.getItem("hlv2_refresh_sec") ?? 10);
+let refreshSec = Number(localStorage.getItem("stv2_refresh_sec") ?? 10);
 let activeSymbol = config.symbol || "BTCUSDT";
 let feed = null;
 let lastData = {};
@@ -21,7 +23,7 @@ let historyInitialized = false;
 let deferredInstallPrompt = null;
 
 // ============================================================================
-// Chart Setup
+// TradingView Lightweight Charts Setup (Candles + SuperTrend Up/Dn + EMA 200)
 // ============================================================================
 const chartEl = document.getElementById("chart");
 const chart = LightweightCharts.createChart(chartEl, {
@@ -35,16 +37,16 @@ const chart = LightweightCharts.createChart(chartEl, {
 const candleSeries = chart.addCandlestickSeries({
   upColor: "#22c55e", downColor: "#ef4444", borderVisible: false, wickUpColor: "#22c55e", wickDownColor: "#ef4444",
 });
-const emaFastSeries = chart.addLineSeries({ color: "rgba(56,189,248,0.75)", lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
-const emaSlowSeries = chart.addLineSeries({ color: "rgba(248,250,252,0.65)", lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
-const vwapSeries = chart.addLineSeries({ color: "rgba(250,204,21,0.7)", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, priceLineVisible: false, lastValueVisible: false });
+const stUpSeries = chart.addLineSeries({ color: "#22c55e", lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
+const stDnSeries = chart.addLineSeries({ color: "#ef4444", lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
+const ema200Series = chart.addLineSeries({ color: "rgba(248,250,252,0.75)", lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
 
 let activePriceLines = [];
 function clearPriceLines() {
   for (const pl of activePriceLines) { try { candleSeries.removePriceLine(pl); } catch (_) {} }
   activePriceLines = [];
 }
-function addPriceLine(price, title, color, style = LightweightCharts.LineStyle.Dashed, width = 2) {
+function addPriceLine(price, title, color, style = LightweightCharts.LineStyle.Solid, width = 2) {
   if (price === null || price === undefined || Number.isNaN(price)) return;
   activePriceLines.push(candleSeries.createPriceLine({ price, color, lineWidth: width, lineStyle: style, axisLabelVisible: true, title }));
 }
@@ -77,17 +79,10 @@ function showToast(ev) {
   setTimeout(() => { div.classList.add("toast-hide"); setTimeout(() => div.remove(), 350); }, 8500);
 }
 
-function renderChecklist(id, checks) {
-  const el = document.getElementById(id);
-  if (!el || !checks) return;
-  const items = [["HTF", checks.htf], ["EMA", checks.ribbon], ["ADX+DI", checks.adx], ["Body", checks.body], ["Vol", checks.vol], ["RSI", checks.rsi], ["VWAP", checks.vwap], ["ATR", checks.atr]];
-  el.innerHTML = items.map(([lbl, ok]) => `<span class="pill ${ok ? "pill-ok" : "pill-no"}">${ok ? "✓" : "✕"} ${lbl}</span>`).join("");
-}
-
 // ============================================================================
-// Render All Coins + Active Chart
+// Render All 6 Coins + Active Chart
 // ============================================================================
-function recomputeAndRender(data, updatedSym, isClosed) {
+function recomputeAndRender(data, updatedSym) {
   lastData = data;
   const toRun = updatedSym ? [updatedSym] : SCANNER_SYMBOLS;
 
@@ -97,7 +92,6 @@ function recomputeAndRender(data, updatedSym, isClosed) {
     resultsBySym[sym] = runStrategyV2(d.candles, d.htfCandles, { ...config, symbol: sym });
   }
 
-  // Combined Multi-Coin Portfolio Stats
   let totTrades = 0, totWins = 0, totLosses = 0, totPnl = 0, totGrossP = 0, totGrossL = 0;
   let allEvents = [];
   for (const sym of SCANNER_SYMBOLS) {
@@ -125,7 +119,7 @@ function recomputeAndRender(data, updatedSym, isClosed) {
   pnlEl.textContent = `${totPnl >= 0 ? "+" : ""}$${totPnl.toFixed(2)}`;
   pnlEl.className = `stat-val ${totPnl >= 0 ? "up" : "down"}`;
 
-  // Render 6-Coin Scanner Strip
+  // 6-Coin Scanner Strip
   const scannerEl = document.getElementById("scannerStrip");
   scannerEl.innerHTML = SCANNER_SYMBOLS.map((sym) => {
     const r = resultsBySym[sym];
@@ -138,9 +132,8 @@ function recomputeAndRender(data, updatedSym, isClosed) {
     const tag =
       st.posDir === 1 ? `<span class="chip-tag tag-buy">IN BUY</span>`
       : st.posDir === -1 ? `<span class="chip-tag tag-sell">IN SELL</span>`
-      : st.checks.sellScore >= config.minConf - 1 || st.checks.buyScore >= config.minConf - 1
-      ? `<span class="chip-tag tag-hot">HOT ${Math.max(st.checks.sellScore, st.checks.buyScore)}/8</span>`
-      : `<span class="chip-tag tag-flat">${st.checks.htfBias}</span>`;
+      : st.stTrend === 1 ? `<span class="chip-tag tag-buy">ST UP</span>`
+      : `<span class="chip-tag tag-sell">ST DN</span>`;
     return `
       <button class="coin-chip ${isSel ? "active" : ""}" data-sym="${sym}">
         <div class="chip-top"><b>${sym.replace("USDT", "")}</b>${tag}</div>
@@ -154,16 +147,16 @@ function recomputeAndRender(data, updatedSym, isClosed) {
     btn.addEventListener("click", () => {
       activeSymbol = btn.dataset.sym;
       config.symbol = activeSymbol;
-      localStorage.setItem("hl_v2_config_s6", JSON.stringify(config));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
       renderActiveCoin(true);
-      recomputeAndRender(lastData, null, false);
+      recomputeAndRender(lastData, null);
     });
   });
 
-  // Render Unified Multi-Coin Signal Feed
+  // Signal Feed
   const feedEl = document.getElementById("signalFeed");
   if (!allEvents.length) {
-    feedEl.innerHTML = `<div class="empty-feed">Scanning 6 coins for high-probability ${config.minConf}/8 setups...</div>`;
+    feedEl.innerHTML = `<div class="empty-feed">Scanning 6 coins for SuperTrend (${config.stPeriod}, ${config.stMult}) signals...</div>`;
   } else {
     feedEl.innerHTML = allEvents.slice(0, 50).map((ev) => {
       const cls = ev.type === "BUY" ? "ev-buy" : ev.type === "SELL" ? "ev-sell" : ev.type === "TP1" ? "ev-tp" : ev.type === "SL_ADJ" ? "ev-info" : "ev-close";
@@ -177,7 +170,6 @@ function recomputeAndRender(data, updatedSym, isClosed) {
     });
   }
 
-  // Trigger Live Alerts for new events across ALL 6 coins
   if (!historyInitialized) {
     allEvents.forEach((ev) => knownEventIds.add(ev.id));
     historyInitialized = true;
@@ -199,50 +191,41 @@ function renderActiveCoin(fit) {
   const d = lastData[activeSymbol];
   if (!r || !r.ready || !d) return;
 
-  document.getElementById("activeCoinTitle").textContent = `${activeSymbol} (${config.tf} + ${config.htfTf} HTF)`;
+  document.getElementById("activeCoinTitle").textContent = `${activeSymbol} • SuperTrend (${config.stPeriod}, ${config.stMult}) • ${config.tf}`;
   const priceEl = document.getElementById("livePrice");
   priceEl.textContent = `${activeSymbol.replace("USDT", "")} $${fmtPx(r.lastPrice)}`;
   priceEl.className = `live-price ${r.lastPrice >= r.prevPrice ? "up" : "down"}`;
 
   candleSeries.setData(d.candles.map((c) => ({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close })));
-  emaFastSeries.setData(config.useRibbonConf ? r.series.emaFast : []);
-  emaSlowSeries.setData(config.useRibbonConf ? r.series.emaSlow : []);
-  vwapSeries.setData(config.useVwapConf ? r.series.vwap : []);
+  stUpSeries.setData(r.series.stUp);
+  stDnSeries.setData(r.series.stDn);
+  ema200Series.setData(config.useEma200 ? r.series.ema200 : []);
   candleSeries.setMarkers(r.markers);
 
   clearPriceLines();
   const st = r.state;
-  if (st.sellArmed && st.lowestGreenOp) {
-    addPriceLine(st.lowestGreenOp, "G-OPEN (SELL)", "#f97316", LightweightCharts.LineStyle.Dashed, 2);
-    addPriceLine(st.lastHighPrice, "HIGH", "rgba(239,68,68,0.65)", LightweightCharts.LineStyle.Dotted, 1);
-  }
-  if (st.buyArmed && st.highestRedOp) {
-    addPriceLine(st.highestRedOp, "R-OPEN (BUY)", "#06b6d4", LightweightCharts.LineStyle.Dashed, 2);
-    addPriceLine(st.lastLowPrice, "LOW", "rgba(34,197,94,0.65)", LightweightCharts.LineStyle.Dotted, 1);
-  }
   if (st.posDir !== 0) {
-    addPriceLine(st.activeEntry, `ENTRY`, "#94a3b8", LightweightCharts.LineStyle.Solid, 1);
-    addPriceLine(st.activeSL, st.slAdjusted ? "TRAIL/BE+ SL" : "SL", st.slAdjusted ? "#06b6d4" : "#ef4444", LightweightCharts.LineStyle.Solid, 2);
+    addPriceLine(st.activeEntry, "ENTRY", "#94a3b8", LightweightCharts.LineStyle.Dashed, 1);
+    addPriceLine(st.activeSL, st.beHit ? "BE+ / TRAIL SL" : "ST SL", st.beHit ? "#06b6d4" : "#ef4444", LightweightCharts.LineStyle.Solid, 2);
   }
 
-  // Active coin position & setups
+  // Position Badge
   const posBadge = document.getElementById("posBadge");
-  if (st.posDir === -1) { posBadge.textContent = st.stage2Hit ? "IN SELL (+1R LOCK)" : st.beHit ? "IN SELL (BE+)" : "IN SELL"; posBadge.className = "badge badge-sell"; }
-  else if (st.posDir === 1) { posBadge.textContent = st.stage2Hit ? "IN BUY (+1R LOCK)" : st.beHit ? "IN BUY (BE+)" : "IN BUY"; posBadge.className = "badge badge-buy"; }
+  if (st.posDir === 1) { posBadge.textContent = st.beHit ? "IN BUY (BE+)" : "IN BUY"; posBadge.className = "badge badge-buy"; }
+  else if (st.posDir === -1) { posBadge.textContent = st.beHit ? "IN SELL (BE+)" : "IN SELL"; posBadge.className = "badge badge-sell"; }
   else { posBadge.textContent = `${activeSymbol.replace("USDT", "")} FLAT`; posBadge.className = "badge badge-flat"; }
 
   document.getElementById("posEntry").textContent = st.posDir !== 0 ? `$${fmtPx(st.activeEntry)}` : "-";
   document.getElementById("posSL").textContent = st.posDir !== 0 ? `$${fmtPx(st.activeSL)}` : "-";
 
-  document.getElementById("sellStatus").textContent = st.sellArmed ? `ARMED • ${st.checks.sellScore}/8 (Min ${config.minConf})` : "WAITING HIGH";
-  document.getElementById("sellHigh").textContent = st.sellArmed ? `$${fmtPx(st.lastHighPrice)}` : "-";
-  document.getElementById("sellBreak").textContent = st.sellArmed ? `$${fmtPx(st.lowestGreenOp)}` : "-";
-  renderChecklist("sellChecklist", st.checks.sell);
-
-  document.getElementById("buyStatus").textContent = st.buyArmed ? `ARMED • ${st.checks.buyScore}/8 (Min ${config.minConf})` : "WAITING LOW";
-  document.getElementById("buyLow").textContent = st.buyArmed ? `$${fmtPx(st.lastLowPrice)}` : "-";
-  document.getElementById("buyBreak").textContent = st.buyArmed ? `$${fmtPx(st.highestRedOp)}` : "-";
-  renderChecklist("buyChecklist", st.checks.buy);
+  // Selected Coin SuperTrend Info Card
+  document.getElementById("coinStDir").textContent = st.stTrend === 1 ? "UPTREND (GREEN)" : "DOWNTREND (RED)";
+  document.getElementById("coinStDir").className = st.stTrend === 1 ? "up" : "down";
+  document.getElementById("coinStLine").textContent = `$${fmtPx(st.stLine)}`;
+  document.getElementById("coinEma200").textContent = `${st.emaBias} ($${fmtPx(st.ema200)})`;
+  document.getElementById("coinEma200").className = st.emaBias === "BULL" ? "up" : "down";
+  document.getElementById("coinHtfSt").textContent = config.useHtfSt ? `${st.htfBias} (${config.htfTf})` : "OFF";
+  document.getElementById("coinStats").textContent = `${r.stats.wins}W / ${r.stats.losses}L • WR ${r.stats.winRate.toFixed(1)}% • PF ${r.stats.profitFactor.toFixed(2)} • ${r.stats.netPnl >= 0 ? "+" : ""}$${r.stats.netPnl.toFixed(2)}`;
 
   if (fit) chart.timeScale().fitContent();
 }
@@ -264,39 +247,42 @@ function startFeed() {
       document.getElementById("wsDot").className = `dot ${state === "LIVE" ? "dot-live" : state === "ERROR" ? "dot-err" : "dot-wait"}`;
       document.getElementById("wsText").textContent = detail;
     },
-    onUpdate: (data, sym, isClosed) => recomputeAndRender(data, sym, isClosed),
+    onUpdate: (data, sym) => recomputeAndRender(data, sym),
   });
   feed.start();
 }
 
 const tfSel = document.getElementById("tfSelect");
-const minConfSel = document.getElementById("minConfSelect");
-const exitModeSel = document.getElementById("exitModeSelect");
+const filterSel = document.getElementById("filterPresetSelect");
 const refreshSel = document.getElementById("refreshSelect");
 tfSel.value = config.tf;
-minConfSel.value = String(config.minConf ?? 8);
-exitModeSel.value = config.exitMode || "hybrid";
+filterSel.value = config.useEma200 && config.useHtfSt ? "both" : config.useHtfSt ? "htf" : config.useEma200 ? "ema200" : "pure";
 refreshSel.value = String(refreshSec);
 
 tfSel.addEventListener("change", () => {
   config.tf = tfSel.value;
-  config.htfTf = config.tf === "1m" ? "5m" : config.tf === "3m" ? "15m" : config.tf === "5m" ? "15m" : "1h";
-  localStorage.setItem("hl_v2_config_s6", JSON.stringify(config));
+  config.htfTf = config.tf === "5m" ? "15m" : config.tf === "15m" ? "1h" : "4h";
+  // Auto-select optimal filter per timeframe
+  if (config.tf === "1h" || config.tf === "4h") {
+    config.useEma200 = true; config.useHtfSt = false; filterSel.value = "ema200";
+  } else {
+    config.useEma200 = false; config.useHtfSt = true; filterSel.value = "htf";
+  }
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
   startFeed();
 });
-minConfSel.addEventListener("change", () => {
-  config.minConf = Number(minConfSel.value);
-  localStorage.setItem("hl_v2_config_s6", JSON.stringify(config));
-  recomputeAndRender(lastData, null, false);
+
+filterSel.addEventListener("change", () => {
+  const v = filterSel.value;
+  config.useEma200 = v === "ema200" || v === "both";
+  config.useHtfSt = v === "htf" || v === "both";
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+  recomputeAndRender(lastData, null);
 });
-exitModeSel.addEventListener("change", () => {
-  config.exitMode = exitModeSel.value;
-  localStorage.setItem("hl_v2_config_s6", JSON.stringify(config));
-  recomputeAndRender(lastData, null, false);
-});
+
 refreshSel.addEventListener("change", () => {
   refreshSec = Number(refreshSel.value);
-  localStorage.setItem("hlv2_refresh_sec", String(refreshSec));
+  localStorage.setItem("stv2_refresh_sec", String(refreshSec));
   if (feed) feed.setRefreshSec(refreshSec);
 });
 document.getElementById("btnRefreshNow").addEventListener("click", () => { if (feed) feed.refreshNow(); });
@@ -318,43 +304,47 @@ syncNotify();
 btnNotify.addEventListener("click", async () => {
   const p = await alerts.requestPermission();
   syncNotify();
-  if (p === "granted") alerts.notify("HL Open Pro v2 Active", "Scanning 6 coins live for profitable setups.", "BUY");
+  if (p === "granted") alerts.notify("SuperTrend Pro v2 Active", "Scanning 6 coins live.", "BUY");
 });
 
 // Settings Modal
 const modal = document.getElementById("settingsModal");
 document.getElementById("btnSettings").addEventListener("click", () => {
-  for (const id of ["useAutoBe", "useStage2Lock", "useTrailSl", "useHtfTrend", "useRibbonConf", "useAdxConf", "useVolConf", "useVwapConf", "requireLowAfterHigh"]) {
-    const el = document.getElementById(`cfg_${id}`);
-    if (el) el.checked = Boolean(config[id]);
-  }
-  for (const id of ["riskPerTradeUsd", "beTriggerR", "beLockR", "stage2TriggerR", "stage2LockR", "slAtrBuf", "minEmaSepAtr", "adxMin"]) {
-    const el = document.getElementById(`cfg_${id}`);
-    if (el) el.value = config[id];
-  }
+  document.getElementById("cfg_stPeriod").value = config.stPeriod;
+  document.getElementById("cfg_stMult").value = config.stMult;
+  document.getElementById("cfg_emaLen").value = config.emaLen;
+  document.getElementById("cfg_maxLossUsd").value = config.maxLossUsd;
+  document.getElementById("cfg_beTriggerR").value = config.beTriggerR;
+  document.getElementById("cfg_beLockR").value = config.beLockR;
+  document.getElementById("cfg_useEma200").checked = Boolean(config.useEma200);
+  document.getElementById("cfg_useHtfSt").checked = Boolean(config.useHtfSt);
+  document.getElementById("cfg_useBe").checked = Boolean(config.useBe);
   modal.classList.add("open");
 });
 document.getElementById("btnCloseModal").addEventListener("click", () => modal.classList.remove("open"));
 modal.addEventListener("click", (e) => { if (e.target === modal) modal.classList.remove("open"); });
 
 document.getElementById("btnSaveSettings").addEventListener("click", () => {
-  for (const id of ["useAutoBe", "useStage2Lock", "useTrailSl", "useHtfTrend", "useRibbonConf", "useAdxConf", "useVolConf", "useVwapConf", "requireLowAfterHigh"]) {
-    const el = document.getElementById(`cfg_${id}`);
-    if (el) config[id] = el.checked;
-  }
-  for (const id of ["riskPerTradeUsd", "beTriggerR", "beLockR", "stage2TriggerR", "stage2LockR", "slAtrBuf", "minEmaSepAtr", "adxMin"]) {
-    const el = document.getElementById(`cfg_${id}`);
-    if (el) config[id] = parseFloat(el.value);
-  }
-  localStorage.setItem("hl_v2_config_s6", JSON.stringify(config));
+  config.stPeriod = parseInt(document.getElementById("cfg_stPeriod").value, 10) || 10;
+  config.stMult = parseFloat(document.getElementById("cfg_stMult").value) || 3.0;
+  config.emaLen = parseInt(document.getElementById("cfg_emaLen").value, 10) || 200;
+  config.maxLossUsd = parseFloat(document.getElementById("cfg_maxLossUsd").value) || 6.0;
+  config.beTriggerR = parseFloat(document.getElementById("cfg_beTriggerR").value) || 1.0;
+  config.beLockR = parseFloat(document.getElementById("cfg_beLockR").value) || 0.15;
+  config.useEma200 = document.getElementById("cfg_useEma200").checked;
+  config.useHtfSt = document.getElementById("cfg_useHtfSt").checked;
+  config.useBe = document.getElementById("cfg_useBe").checked;
+  filterSel.value = config.useEma200 && config.useHtfSt ? "both" : config.useHtfSt ? "htf" : config.useEma200 ? "ema200" : "pure";
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
   modal.classList.remove("open");
-  recomputeAndRender(lastData, null, false);
+  recomputeAndRender(lastData, null);
 });
 
 document.getElementById("btnResetSettings").addEventListener("click", () => {
   config = { ...DEFAULT_CONFIG_V2, symbol: activeSymbol };
-  localStorage.setItem("hl_v2_config_s6", JSON.stringify(config));
-  tfSel.value = config.tf; minConfSel.value = String(config.minConf); exitModeSel.value = config.exitMode;
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+  tfSel.value = config.tf;
+  filterSel.value = "ema200";
   modal.classList.remove("open");
   startFeed();
 });

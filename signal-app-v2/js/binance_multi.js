@@ -74,8 +74,8 @@ export class MultiCoinBinanceFeed {
       await Promise.all(
         batch.map(async (sym) => {
           const [mRes, hRes] = await Promise.all([
-            fetch(`${ep.rest}?symbol=${sym}&interval=${this.tf}&limit=500`, { cache: "no-store" }),
-            fetch(`${ep.rest}?symbol=${sym}&interval=${this.htfTf}&limit=200`, { cache: "no-store" }),
+            fetch(`${ep.rest}?symbol=${sym}&interval=${this.tf}&limit=800`, { cache: "no-store" }),
+            fetch(`${ep.rest}?symbol=${sym}&interval=${this.htfTf}&limit=300`, { cache: "no-store" }),
           ]);
           if (!mRes.ok || !hRes.ok) throw new Error(`HTTP ${mRes.status}/${hRes.status}`);
           const [mRaw, hRaw] = await Promise.all([mRes.json(), hRes.json()]);

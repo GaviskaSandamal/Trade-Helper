@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#070b14" />
-  <title>HL Open Pro v2 — 6-Coin High-Win-Rate Scanner</title>
+  <title>SuperTrend Pro v2 — KivancOzbilgic 6-Coin Scanner</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="apple-touch-icon" href="./icon.svg" />
@@ -17,9 +17,9 @@
   <!-- Topbar -->
   <header class="topbar">
     <div class="brand">
-      <img src="./icon.svg" alt="v2" class="brand-icon" />
+      <img src="./icon.svg" alt="ST v2" class="brand-icon" />
       <div>
-        <div class="brand-title">HL Open Pro <span class="v2-pill">v2 PRO</span></div>
+        <div class="brand-title">SuperTrend Pro <span class="v2-pill">v2</span></div>
         <div class="ws-status"><span id="wsDot" class="dot dot-wait"></span><span id="wsText">Connecting 6 coins...</span></div>
       </div>
     </div>
@@ -27,20 +27,16 @@
     <div class="ticker-group">
       <div id="livePrice" class="live-price">BTC $--.--</div>
       <select id="tfSelect" class="ctrl-select" aria-label="Timeframe">
-        <option value="1m">1m (HTF 5m)</option>
-        <option value="3m">3m (HTF 15m)</option>
-        <option value="5m" selected>5m (HTF 15m)</option>
-        <option value="15m">15m (HTF 1h)</option>
+        <option value="1h" selected>1h (Best • EMA 200)</option>
+        <option value="15m">15m (HTF 1h ST)</option>
+        <option value="5m">5m (HTF 15m ST)</option>
+        <option value="4h">4h (EMA 200)</option>
       </select>
-      <select id="minConfSelect" class="ctrl-select" aria-label="Min Confirmations">
-        <option value="8" selected>Min 8/8 Conf</option>
-        <option value="7">Min 7/8 Conf</option>
-        <option value="6">Min 6/8 Conf</option>
-      </select>
-      <select id="exitModeSelect" class="ctrl-select" aria-label="Exit Mode">
-        <option value="hybrid" selected>Exit: Hybrid</option>
-        <option value="opp_conf">Exit: Opp Conf</option>
-        <option value="trail">Exit: Trail SL</option>
+      <select id="filterPresetSelect" class="ctrl-select" aria-label="Trend Filter">
+        <option value="ema200" selected>Filter: EMA 200</option>
+        <option value="htf">Filter: HTF SuperTrend</option>
+        <option value="both">Filter: EMA200 + HTF</option>
+        <option value="pure">Filter: Pure ST</option>
       </select>
     </div>
 
@@ -72,15 +68,15 @@
     <div class="stat-box">
       <span class="stat-lbl">Profit Factor</span>
       <span id="statPF" class="stat-val">-</span>
-      <span class="stat-sub">BE+ • Stage-2 • Trail SL</span>
+      <span class="stat-sub">ST Trail SL + BE+ 1R</span>
     </div>
     <div class="stat-box">
       <span class="stat-lbl">Net PnL ($6 Max Loss)</span>
       <span id="statPnl" class="stat-val">$0.00</span>
-      <span class="stat-sub">SL Exit Only • No TP</span>
+      <span class="stat-sub">SL-Only Exit • No TP</span>
     </div>
     <div class="stat-box stat-pos">
-      <span class="stat-lbl">Selected Coin Status</span>
+      <span class="stat-lbl">Selected Coin Position</span>
       <span id="posBadge" class="badge badge-flat">FLAT</span>
       <span class="stat-sub">Entry: <b id="posEntry">-</b> | SL: <b id="posSL">-</b></span>
     </div>
@@ -90,45 +86,38 @@
   <main class="main-grid">
     <section class="chart-panel">
       <div class="panel-header">
-        <span id="activeCoinTitle">BTCUSDT (5m + 15m HTF)</span>
+        <span id="activeCoinTitle">BTCUSDT • SuperTrend (10, 3.0) • 1h</span>
         <div class="legend">
-          <span class="leg"><i style="background:#f97316"></i>G-OPEN</span>
-          <span class="leg"><i style="background:#06b6d4"></i>R-OPEN</span>
-          <span class="leg"><i style="background:#38bdf8"></i>EMA 21</span>
-          <span class="leg"><i style="background:#f8fafc"></i>EMA 50</span>
+          <span class="leg"><i style="background:#22c55e"></i>ST UP (BUY SL)</span>
+          <span class="leg"><i style="background:#ef4444"></i>ST DN (SELL SL)</span>
+          <span class="leg"><i style="background:#f8fafc"></i>EMA 200</span>
         </div>
       </div>
       <div id="chart" class="chart-box"></div>
     </section>
 
     <aside class="side-panel">
-      <div class="card card-sell">
-        <div class="card-head">
-          <span class="card-title">SELL Setup (Last High)</span>
-          <span id="sellStatus" class="card-status">WAITING</span>
-        </div>
-        <div class="kv-row">
-          <div><small>Last High</small><strong id="sellHigh">-</strong></div>
-          <div><small>Lowest Green Open</small><strong id="sellBreak" class="txt-orange">-</strong></div>
-        </div>
-        <div id="sellChecklist" class="checklist"></div>
-      </div>
-
+      <!-- Selected Coin SuperTrend Status Card -->
       <div class="card card-buy">
         <div class="card-head">
-          <span class="card-title">BUY Setup (Last Low)</span>
-          <span id="buyStatus" class="card-status">WAITING</span>
+          <span class="card-title">SuperTrend Status (KivancOzbilgic)</span>
+          <span class="card-status">SL-Only</span>
         </div>
         <div class="kv-row">
-          <div><small>Last Low</small><strong id="buyLow">-</strong></div>
-          <div><small>Highest Red Open</small><strong id="buyBreak" class="txt-aqua">-</strong></div>
+          <div><small>SuperTrend Trend</small><strong id="coinStDir">-</strong></div>
+          <div><small>ST Trailing SL Line</small><strong id="coinStLine">-</strong></div>
         </div>
-        <div id="buyChecklist" class="checklist"></div>
+        <div class="kv-row">
+          <div><small>EMA 200 Filter</small><strong id="coinEma200">-</strong></div>
+          <div><small>HTF SuperTrend</small><strong id="coinHtfSt">-</strong></div>
+        </div>
+        <div style="font-size:0.74rem; color:#94a3b8; margin-top:4px;" id="coinStats">-</div>
       </div>
 
-      <div class="card feed-card">
+      <!-- Unified 6-Coin Signal Feed -->
+      <div class="card feed-card" style="max-height: 520px;">
         <div class="card-head">
-          <span class="card-title">All-6-Coins Signal Feed</span>
+          <span class="card-title">All-6-Coins Live Signal Feed</span>
           <span class="card-status">Tap to View</span>
         </div>
         <div id="signalFeed" class="signal-feed">
@@ -142,35 +131,27 @@
   <div id="settingsModal" class="modal-backdrop">
     <div class="modal">
       <div class="modal-head">
-        <h3>HL Open Pro v2 Settings</h3>
+        <h3>SuperTrend Pro v2 Settings</h3>
         <button id="btnCloseModal" class="btn-icon">✕</button>
       </div>
       <div class="modal-body">
         <div class="cfg-section">
-          <h4>SL-Only Exit Rules (No TP Needed)</h4>
+          <h4>KivancOzbilgic SuperTrend Parameters</h4>
           <div class="cfg-grid">
-            <label><input type="checkbox" id="cfg_useAutoBe" /> Auto Move SL to BE+</label>
-            <label>BE+ Trigger (R) <input type="number" id="cfg_beTriggerR" step="0.1" min="0.5" /></label>
-            <label>BE+ Lock Offset (R) <input type="number" id="cfg_beLockR" step="0.05" min="0" /></label>
-            <label><input type="checkbox" id="cfg_useStage2Lock" /> Stage-2 SL Profit Lock</label>
-            <label>Stage-2 Trigger (R) <input type="number" id="cfg_stage2TriggerR" step="0.2" min="1.2" /></label>
-            <label>Stage-2 Lock (R) <input type="number" id="cfg_stage2LockR" step="0.1" min="0.3" /></label>
-            <label><input type="checkbox" id="cfg_useTrailSl" /> Trail SL on New Setup</label>
+            <label>ATR Period <input type="number" id="cfg_stPeriod" min="2" max="50" /></label>
+            <label>ATR Multiplier <input type="number" id="cfg_stMult" step="0.1" min="0.5" max="10" /></label>
+            <label><input type="checkbox" id="cfg_useEma200" /> Use EMA 200 Filter</label>
+            <label>EMA Length <input type="number" id="cfg_emaLen" min="20" max="500" /></label>
+            <label><input type="checkbox" id="cfg_useHtfSt" /> Use HTF SuperTrend Filter</label>
           </div>
         </div>
         <div class="cfg-section">
-          <h4>Risk ($6 Max Loss) & Chop Guards</h4>
+          <h4>Risk ($6 Max Loss) & Auto BE+ (No TP)</h4>
           <div class="cfg-grid">
-            <label>Max Loss / Trade ($) <input type="number" id="cfg_riskPerTradeUsd" step="0.5" min="0.5" /></label>
-            <label>SL Buffer (ATR) <input type="number" id="cfg_slAtrBuf" step="0.05" min="0" /></label>
-            <label>Min EMA Sep (ATR) <input type="number" id="cfg_minEmaSepAtr" step="0.05" min="0" /></label>
-            <label>Min ADX <input type="number" id="cfg_adxMin" step="1" min="10" /></label>
-            <label><input type="checkbox" id="cfg_useHtfTrend" /> HTF EMA 50 Trend</label>
-            <label><input type="checkbox" id="cfg_useRibbonConf" /> EMA 21/50 Ribbon</label>
-            <label><input type="checkbox" id="cfg_useAdxConf" /> ADX + DI Filter</label>
-            <label><input type="checkbox" id="cfg_useVolConf" /> Volume Surge</label>
-            <label><input type="checkbox" id="cfg_useVwapConf" /> VWAP Filter</label>
-            <label><input type="checkbox" id="cfg_requireLowAfterHigh" /> BUY: Low After High Only</label>
+            <label>Max Loss / Trade ($) <input type="number" id="cfg_maxLossUsd" step="0.5" min="0.5" /></label>
+            <label><input type="checkbox" id="cfg_useBe" /> Auto Move SL to BE+</label>
+            <label>BE+ Trigger (R) <input type="number" id="cfg_beTriggerR" step="0.1" min="0.5" /></label>
+            <label>BE+ Lock Offset (R) <input type="number" id="cfg_beLockR" step="0.05" min="0" /></label>
           </div>
         </div>
       </div>

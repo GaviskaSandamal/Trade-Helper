@@ -1,4 +1,4 @@
-const CACHE_NAME = "hl-open-pro-v2-2";
+const CACHE_NAME = "hl-supertrend-v2-3";
 const ASSETS = ["./", "./index.html", "./styles.css", "./manifest.json", "./icon.svg", "./js/app_v2.js", "./js/binance_multi.js", "./js/strategy_v2.js", "./js/alerts.js"];
 
 self.addEventListener("install", (e) => {
