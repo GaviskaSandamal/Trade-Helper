@@ -72,12 +72,12 @@
     <div class="stat-box">
       <span class="stat-lbl">Profit Factor</span>
       <span id="statPF" class="stat-val">-</span>
-      <span class="stat-sub">50% TP1 + BE+ + S2</span>
+      <span class="stat-sub">BE+ • Stage-2 • Trail SL</span>
     </div>
     <div class="stat-box">
-      <span class="stat-lbl">Net PnL ($3 Risk)</span>
+      <span class="stat-lbl">Net PnL ($6 Max Loss)</span>
       <span id="statPnl" class="stat-val">$0.00</span>
-      <span class="stat-sub">Last 500 Bars / Coin</span>
+      <span class="stat-sub">SL Exit Only • No TP</span>
     </div>
     <div class="stat-box stat-pos">
       <span class="stat-lbl">Selected Coin Status</span>
@@ -94,7 +94,6 @@
         <div class="legend">
           <span class="leg"><i style="background:#f97316"></i>G-OPEN</span>
           <span class="leg"><i style="background:#06b6d4"></i>R-OPEN</span>
-          <span class="leg"><i style="background:#84cc16"></i>TP1 50%</span>
           <span class="leg"><i style="background:#38bdf8"></i>EMA 21</span>
           <span class="leg"><i style="background:#f8fafc"></i>EMA 50</span>
         </div>
@@ -148,22 +147,21 @@
       </div>
       <div class="modal-body">
         <div class="cfg-section">
-          <h4>Profit-Booster Exit Rules</h4>
+          <h4>SL-Only Exit Rules (No TP Needed)</h4>
           <div class="cfg-grid">
-            <label><input type="checkbox" id="cfg_usePartialTp" /> 50% Partial TP1</label>
-            <label>TP1 Target (R) <input type="number" id="cfg_partialTpR" step="0.1" min="0.5" /></label>
-            <label><input type="checkbox" id="cfg_useAutoBe" /> Auto BE+ on TP1</label>
-            <label>BE+ Offset (R) <input type="number" id="cfg_beLockR" step="0.05" min="0" /></label>
-            <label><input type="checkbox" id="cfg_useStage2Lock" /> Stage-2 Profit Lock</label>
+            <label><input type="checkbox" id="cfg_useAutoBe" /> Auto Move SL to BE+</label>
+            <label>BE+ Trigger (R) <input type="number" id="cfg_beTriggerR" step="0.1" min="0.5" /></label>
+            <label>BE+ Lock Offset (R) <input type="number" id="cfg_beLockR" step="0.05" min="0" /></label>
+            <label><input type="checkbox" id="cfg_useStage2Lock" /> Stage-2 SL Profit Lock</label>
             <label>Stage-2 Trigger (R) <input type="number" id="cfg_stage2TriggerR" step="0.2" min="1.2" /></label>
             <label>Stage-2 Lock (R) <input type="number" id="cfg_stage2LockR" step="0.1" min="0.3" /></label>
             <label><input type="checkbox" id="cfg_useTrailSl" /> Trail SL on New Setup</label>
           </div>
         </div>
         <div class="cfg-section">
-          <h4>Risk & Chop Guards</h4>
+          <h4>Risk ($6 Max Loss) & Chop Guards</h4>
           <div class="cfg-grid">
-            <label>Risk per Trade ($) <input type="number" id="cfg_riskPerTradeUsd" step="0.5" min="0.5" /></label>
+            <label>Max Loss / Trade ($) <input type="number" id="cfg_riskPerTradeUsd" step="0.5" min="0.5" /></label>
             <label>SL Buffer (ATR) <input type="number" id="cfg_slAtrBuf" step="0.05" min="0" /></label>
             <label>Min EMA Sep (ATR) <input type="number" id="cfg_minEmaSepAtr" step="0.05" min="0" /></label>
             <label>Min ADX <input type="number" id="cfg_adxMin" step="1" min="10" /></label>

@@ -4,7 +4,7 @@ import { alerts } from "./alerts.js";
 
 function loadConfig() {
   try {
-    return { ...DEFAULT_CONFIG_V2, ...JSON.parse(localStorage.getItem("hl_v2_config") || "{}") };
+    return { ...DEFAULT_CONFIG_V2, ...JSON.parse(localStorage.getItem("hl_v2_config_s6") || "{}") };
   } catch {
     return { ...DEFAULT_CONFIG_V2 };
   }
@@ -154,7 +154,7 @@ function recomputeAndRender(data, updatedSym, isClosed) {
     btn.addEventListener("click", () => {
       activeSymbol = btn.dataset.sym;
       config.symbol = activeSymbol;
-      localStorage.setItem("hl_v2_config", JSON.stringify(config));
+      localStorage.setItem("hl_v2_config_s6", JSON.stringify(config));
       renderActiveCoin(true);
       recomputeAndRender(lastData, null, false);
     });
@@ -223,16 +223,12 @@ function renderActiveCoin(fit) {
   if (st.posDir !== 0) {
     addPriceLine(st.activeEntry, `ENTRY`, "#94a3b8", LightweightCharts.LineStyle.Solid, 1);
     addPriceLine(st.activeSL, st.slAdjusted ? "TRAIL/BE+ SL" : "SL", st.slAdjusted ? "#06b6d4" : "#ef4444", LightweightCharts.LineStyle.Solid, 2);
-    if (config.usePartialTp && !st.partialHit && st.activeSlDist) {
-      const tp1 = st.posDir === -1 ? st.activeEntry - st.activeSlDist * config.partialTpR : st.activeEntry + st.activeSlDist * config.partialTpR;
-      addPriceLine(tp1, "TP1 (50%)", "#84cc16", LightweightCharts.LineStyle.Dashed, 1);
-    }
   }
 
   // Active coin position & setups
   const posBadge = document.getElementById("posBadge");
-  if (st.posDir === -1) { posBadge.textContent = st.partialHit ? "IN SELL (50% LOCKED)" : "IN SELL"; posBadge.className = "badge badge-sell"; }
-  else if (st.posDir === 1) { posBadge.textContent = st.partialHit ? "IN BUY (50% LOCKED)" : "IN BUY"; posBadge.className = "badge badge-buy"; }
+  if (st.posDir === -1) { posBadge.textContent = st.stage2Hit ? "IN SELL (+1R LOCK)" : st.beHit ? "IN SELL (BE+)" : "IN SELL"; posBadge.className = "badge badge-sell"; }
+  else if (st.posDir === 1) { posBadge.textContent = st.stage2Hit ? "IN BUY (+1R LOCK)" : st.beHit ? "IN BUY (BE+)" : "IN BUY"; posBadge.className = "badge badge-buy"; }
   else { posBadge.textContent = `${activeSymbol.replace("USDT", "")} FLAT`; posBadge.className = "badge badge-flat"; }
 
   document.getElementById("posEntry").textContent = st.posDir !== 0 ? `$${fmtPx(st.activeEntry)}` : "-";
@@ -285,17 +281,17 @@ refreshSel.value = String(refreshSec);
 tfSel.addEventListener("change", () => {
   config.tf = tfSel.value;
   config.htfTf = config.tf === "1m" ? "5m" : config.tf === "3m" ? "15m" : config.tf === "5m" ? "15m" : "1h";
-  localStorage.setItem("hl_v2_config", JSON.stringify(config));
+  localStorage.setItem("hl_v2_config_s6", JSON.stringify(config));
   startFeed();
 });
 minConfSel.addEventListener("change", () => {
   config.minConf = Number(minConfSel.value);
-  localStorage.setItem("hl_v2_config", JSON.stringify(config));
+  localStorage.setItem("hl_v2_config_s6", JSON.stringify(config));
   recomputeAndRender(lastData, null, false);
 });
 exitModeSel.addEventListener("change", () => {
   config.exitMode = exitModeSel.value;
-  localStorage.setItem("hl_v2_config", JSON.stringify(config));
+  localStorage.setItem("hl_v2_config_s6", JSON.stringify(config));
   recomputeAndRender(lastData, null, false);
 });
 refreshSel.addEventListener("change", () => {
@@ -328,11 +324,11 @@ btnNotify.addEventListener("click", async () => {
 // Settings Modal
 const modal = document.getElementById("settingsModal");
 document.getElementById("btnSettings").addEventListener("click", () => {
-  for (const id of ["usePartialTp", "useAutoBe", "useStage2Lock", "useTrailSl", "useHtfTrend", "useRibbonConf", "useAdxConf", "useVolConf", "useVwapConf", "requireLowAfterHigh"]) {
+  for (const id of ["useAutoBe", "useStage2Lock", "useTrailSl", "useHtfTrend", "useRibbonConf", "useAdxConf", "useVolConf", "useVwapConf", "requireLowAfterHigh"]) {
     const el = document.getElementById(`cfg_${id}`);
     if (el) el.checked = Boolean(config[id]);
   }
-  for (const id of ["riskPerTradeUsd", "partialTpR", "beLockR", "stage2TriggerR", "stage2LockR", "slAtrBuf", "minEmaSepAtr", "adxMin"]) {
+  for (const id of ["riskPerTradeUsd", "beTriggerR", "beLockR", "stage2TriggerR", "stage2LockR", "slAtrBuf", "minEmaSepAtr", "adxMin"]) {
     const el = document.getElementById(`cfg_${id}`);
     if (el) el.value = config[id];
   }
@@ -342,22 +338,22 @@ document.getElementById("btnCloseModal").addEventListener("click", () => modal.c
 modal.addEventListener("click", (e) => { if (e.target === modal) modal.classList.remove("open"); });
 
 document.getElementById("btnSaveSettings").addEventListener("click", () => {
-  for (const id of ["usePartialTp", "useAutoBe", "useStage2Lock", "useTrailSl", "useHtfTrend", "useRibbonConf", "useAdxConf", "useVolConf", "useVwapConf", "requireLowAfterHigh"]) {
+  for (const id of ["useAutoBe", "useStage2Lock", "useTrailSl", "useHtfTrend", "useRibbonConf", "useAdxConf", "useVolConf", "useVwapConf", "requireLowAfterHigh"]) {
     const el = document.getElementById(`cfg_${id}`);
     if (el) config[id] = el.checked;
   }
-  for (const id of ["riskPerTradeUsd", "partialTpR", "beLockR", "stage2TriggerR", "stage2LockR", "slAtrBuf", "minEmaSepAtr", "adxMin"]) {
+  for (const id of ["riskPerTradeUsd", "beTriggerR", "beLockR", "stage2TriggerR", "stage2LockR", "slAtrBuf", "minEmaSepAtr", "adxMin"]) {
     const el = document.getElementById(`cfg_${id}`);
     if (el) config[id] = parseFloat(el.value);
   }
-  localStorage.setItem("hl_v2_config", JSON.stringify(config));
+  localStorage.setItem("hl_v2_config_s6", JSON.stringify(config));
   modal.classList.remove("open");
   recomputeAndRender(lastData, null, false);
 });
 
 document.getElementById("btnResetSettings").addEventListener("click", () => {
   config = { ...DEFAULT_CONFIG_V2, symbol: activeSymbol };
-  localStorage.setItem("hl_v2_config", JSON.stringify(config));
+  localStorage.setItem("hl_v2_config_s6", JSON.stringify(config));
   tfSel.value = config.tf; minConfSel.value = String(config.minConf); exitModeSel.value = config.exitMode;
   modal.classList.remove("open");
   startFeed();

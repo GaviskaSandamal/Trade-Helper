@@ -49,23 +49,19 @@ export const DEFAULT_CONFIG_V2 = {
   maxCandleAtr: 2.8,
   cooldownBars: 2,
 
-  // v2 Risk, Partial TP & 2-Stage Profit Lock
+  // v2 Risk ($6 Max Loss) & 100% Single-Exit SL Management (No TP / No Partial Close)
   accBalance: 6.0,
-  riskPerTradeUsd: 3.0, // Risk $3 per trade (safe for $6 account across multiple coins)
+  riskPerTradeUsd: 6.0, // Exact $6.00 max loss per trade (incl. fees)
   slAtrBuf: 0.25,
   exitMode: "hybrid", // "hybrid" | "opp_conf" | "trail"
-  usePartialTp: true,
-  partialTpR: 1.0, // Take 50% profit at +1.0R & lock BE+
-  partialPct: 0.5,
   useAutoBe: true,
+  beTriggerR: 1.0, // Move 100% SL to BE+ when +1.0R is reached
   beLockR: 0.15,
   useStage2Lock: true,
-  stage2TriggerR: 2.0,
+  stage2TriggerR: 2.0, // Move 100% SL to +1.0R when +2.0R is reached
   stage2LockR: 1.0,
   useTrailSl: true,
   trailMode: "break",
-  useFixedTp: false,
-  rrRatio: 3.0,
   feePct: 0.08,
 };
 
@@ -262,9 +258,9 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
   let buyArmed = false, lastLowPrice = null, lastLowBar = null, highestRedOp = null, redCount = 0, buyArmedAt = null;
 
   let posDir = 0;
-  let activeEntry = null, activeSL = null, activeSlDist = null, activeTP = null, activeQty = 0, remQty = 0;
-  let activeEntryTime = null, realizedPartialPnl = 0;
-  let partialHit = false, stage2Hit = false, slAdjusted = false, lastCloseBar = null;
+  let activeEntry = null, activeSL = null, activeSlDist = null, activeQty = 0;
+  let activeEntryTime = null;
+  let beHit = false, stage2Hit = false, slAdjusted = false, lastCloseBar = null;
 
   const events = [], trades = [], markers = [];
   let latestChecks = { sell: {}, buy: {}, htfBias: "LOADING", adx: 0, rsi: 50, atr: 0 };
@@ -277,97 +273,16 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
     const c = candles[i];
     const barConfirmed = c.isClosed !== false;
 
-    // 1. Check active position Partial TP, Stage-2 Lock & SL/TP Hit
+    // 1. Check active position: Auto BE+, Stage-2 Lock & SL Hit (100% Single-Exit, No TP)
     if (posDir !== 0 && activeSL !== null) {
-      // Check Partial TP intra-bar first (if target hit before SL)
-      if (cfg.usePartialTp && !partialHit && activeSlDist) {
-        const ptPrice = posDir === -1 ? activeEntry - activeSlDist * cfg.partialTpR : activeEntry + activeSlDist * cfg.partialTpR;
-        const ptHit = posDir === -1 ? c.low <= ptPrice : c.high >= ptPrice;
-        if (ptHit) {
-          partialHit = true;
-          const pQty = activeQty * cfg.partialPct;
-          remQty = activeQty - pQty;
-          const gross = posDir === -1 ? (activeEntry - ptPrice) * pQty : (ptPrice - activeEntry) * pQty;
-          const fee = (activeEntry + ptPrice) * pQty * (cfg.feePct / 200);
-          realizedPartialPnl += gross - fee;
-
-          // Move SL to BE+
-          const feeBuf = cfg.feePct / 100 + 0.0001;
-          if (cfg.useAutoBe) {
-            const beSl = posDir === -1
-              ? activeEntry * (1 - feeBuf) - activeSlDist * cfg.beLockR
-              : activeEntry * (1 + feeBuf) + activeSlDist * cfg.beLockR;
-            if ((posDir === -1 && beSl < activeSL) || (posDir === 1 && beSl > activeSL)) {
-              activeSL = beSl;
-              slAdjusted = true;
-            }
-          }
-
-          markers.push({
-            time: c.time,
-            position: posDir === -1 ? "belowBar" : "aboveBar",
-            color: "#84cc16",
-            shape: "circle",
-            text: "TP1 50%",
-          });
-          events.push({
-            id: `tp1-${cfg.symbol}-${c.time}`,
-            symbol: cfg.symbol,
-            type: "TP1",
-            dir: posDir === -1 ? "SELL" : "BUY",
-            time: c.time,
-            price: ptPrice,
-            msg: `[${cfg.symbol}] 50% TP1 @ ${fPx(ptPrice)} (+$${realizedPartialPnl.toFixed(2)}) • SL -> BE+ ${fPx(activeSL)}`,
-          });
-        }
-      }
-
-      // Stage 2 Profit Lock (+2.0R -> SL to +1.0R)
-      if (useTrailAndBe && cfg.useStage2Lock && !stage2Hit && activeSlDist) {
-        const s2Trigger = posDir === -1 ? activeEntry - activeSlDist * cfg.stage2TriggerR : activeEntry + activeSlDist * cfg.stage2TriggerR;
-        if ((posDir === -1 && c.low <= s2Trigger) || (posDir === 1 && c.high >= s2Trigger)) {
-          stage2Hit = true;
-          const s2Sl = posDir === -1 ? activeEntry - activeSlDist * cfg.stage2LockR : activeEntry + activeSlDist * cfg.stage2LockR;
-          if ((posDir === -1 && s2Sl < activeSL) || (posDir === 1 && s2Sl > activeSL)) {
-            activeSL = s2Sl;
-            slAdjusted = true;
-            events.push({
-              id: `s2-${cfg.symbol}-${c.time}`,
-              symbol: cfg.symbol,
-              type: "SL_ADJ",
-              dir: posDir === -1 ? "SELL" : "BUY",
-              time: c.time,
-              price: activeSL,
-              msg: `[${cfg.symbol}] STAGE-2 LOCK (+${cfg.stage2LockR}R) -> SL ${fPx(activeSL)}`,
-            });
-          }
-        }
-      }
-
-      // Check SL / Final TP Hit
-      let exitPrice = null, exitReason = null;
-      if (posDir === -1) {
-        if (c.high >= activeSL) {
-          exitPrice = activeSL;
-          exitReason = partialHit ? "BE+/TRAIL EXIT" : slAdjusted ? "TRAIL SL" : "SL HIT";
-        } else if (cfg.useFixedTp && activeTP !== null && c.low <= activeTP) {
-          exitPrice = activeTP;
-          exitReason = "FINAL TP";
-        }
-      } else {
-        if (c.low <= activeSL) {
-          exitPrice = activeSL;
-          exitReason = partialHit ? "BE+/TRAIL EXIT" : slAdjusted ? "TRAIL SL" : "SL HIT";
-        } else if (cfg.useFixedTp && activeTP !== null && c.high >= activeTP) {
-          exitPrice = activeTP;
-          exitReason = "FINAL TP";
-        }
-      }
-
-      if (exitPrice !== null) {
-        const grossRem = posDir === -1 ? (activeEntry - exitPrice) * remQty : (exitPrice - activeEntry) * remQty;
-        const feeRem = (activeEntry + exitPrice) * remQty * (cfg.feePct / 200);
-        const totalPnl = realizedPartialPnl + (grossRem - feeRem);
+      // Check SL Hit first on the current candle
+      const slHit = posDir === -1 ? c.high >= activeSL : c.low <= activeSL;
+      if (slHit) {
+        const exitPrice = activeSL;
+        const exitReason = stage2Hit ? "STAGE-2 SL" : beHit ? "BE+ SL" : slAdjusted ? "TRAIL SL" : "SL HIT";
+        const gross = posDir === -1 ? (activeEntry - exitPrice) * activeQty : (exitPrice - activeEntry) * activeQty;
+        const fee = (activeEntry + exitPrice) * activeQty * (cfg.feePct / 200);
+        const totalPnl = gross - fee;
         const dirName = posDir === -1 ? "SELL" : "BUY";
 
         trades.push({
@@ -393,9 +308,70 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
           msg: `[${cfg.symbol}] ${dirName} CLOSED (${exitReason}) @ ${fPx(exitPrice)} | PnL: ${totalPnl >= 0 ? "+" : ""}$${totalPnl.toFixed(2)}`,
         });
 
-        posDir = 0; activeEntry = null; activeSL = null; activeSlDist = null; activeTP = null;
-        activeQty = 0; remQty = 0; realizedPartialPnl = 0; partialHit = false; stage2Hit = false; slAdjusted = false;
+        posDir = 0; activeEntry = null; activeSL = null; activeSlDist = null;
+        activeQty = 0; beHit = false; stage2Hit = false; slAdjusted = false;
         lastCloseBar = i;
+      } else {
+        // Stage 1: Auto BE+ (move full SL to Entry + Fees + Lock Offset when trigger R is hit)
+        if (useTrailAndBe && cfg.useAutoBe && !beHit && activeSlDist) {
+          const beTrigger = posDir === -1 ? activeEntry - activeSlDist * cfg.beTriggerR : activeEntry + activeSlDist * cfg.beTriggerR;
+          if ((posDir === -1 && c.low <= beTrigger) || (posDir === 1 && c.high >= beTrigger)) {
+            beHit = true;
+            const feeBuf = cfg.feePct / 100 + 0.0001;
+            const beSl = posDir === -1
+              ? activeEntry * (1 - feeBuf) - activeSlDist * cfg.beLockR
+              : activeEntry * (1 + feeBuf) + activeSlDist * cfg.beLockR;
+            if ((posDir === -1 && beSl < activeSL) || (posDir === 1 && beSl > activeSL)) {
+              activeSL = beSl;
+              slAdjusted = true;
+              markers.push({
+                time: c.time,
+                position: posDir === -1 ? "aboveBar" : "belowBar",
+                color: "#84cc16",
+                shape: "circle",
+                text: "BE+",
+              });
+              events.push({
+                id: `be-${cfg.symbol}-${c.time}`,
+                symbol: cfg.symbol,
+                type: "TP1",
+                dir: posDir === -1 ? "SELL" : "BUY",
+                time: c.time,
+                price: activeSL,
+                msg: `[${cfg.symbol}] MOVE SL -> BE+ @ ${fPx(activeSL)} (+${cfg.beLockR}R Locked)`,
+              });
+            }
+          }
+        }
+
+        // Stage 2: Profit Lock (+2.0R -> Move full SL to +1.0R)
+        if (useTrailAndBe && cfg.useStage2Lock && !stage2Hit && activeSlDist) {
+          const s2Trigger = posDir === -1 ? activeEntry - activeSlDist * cfg.stage2TriggerR : activeEntry + activeSlDist * cfg.stage2TriggerR;
+          if ((posDir === -1 && c.low <= s2Trigger) || (posDir === 1 && c.high >= s2Trigger)) {
+            stage2Hit = true;
+            const s2Sl = posDir === -1 ? activeEntry - activeSlDist * cfg.stage2LockR : activeEntry + activeSlDist * cfg.stage2LockR;
+            if ((posDir === -1 && s2Sl < activeSL) || (posDir === 1 && s2Sl > activeSL)) {
+              activeSL = s2Sl;
+              slAdjusted = true;
+              markers.push({
+                time: c.time,
+                position: posDir === -1 ? "aboveBar" : "belowBar",
+                color: "#06b6d4",
+                shape: "circle",
+                text: "SL +1R",
+              });
+              events.push({
+                id: `s2-${cfg.symbol}-${c.time}`,
+                symbol: cfg.symbol,
+                type: "SL_ADJ",
+                dir: posDir === -1 ? "SELL" : "BUY",
+                time: c.time,
+                price: activeSL,
+                msg: `[${cfg.symbol}] STAGE-2 LOCK (+${cfg.stage2LockR}R) -> MOVE SL TO ${fPx(activeSL)}`,
+              });
+            }
+          }
+        }
       }
     }
 
@@ -527,13 +503,12 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
       const entryPx = c.close;
       const slPx = rawSellSl;
       const slDist = slPx - entryPx;
-      // Dynamic risk-normalized qty so max loss = riskPerTradeUsd (incl. fees)
+      // Dynamic risk-normalized qty so max loss = $6.00 (incl. fees)
       const denom = slDist + entryPx * (cfg.feePct / 100);
       const qty = denom > 0 ? cfg.riskPerTradeUsd / denom : 0;
-      const tpPx = entryPx - slDist * cfg.rrRatio;
 
-      posDir = -1; activeEntry = entryPx; activeSL = slPx; activeSlDist = slDist; activeTP = cfg.useFixedTp ? tpPx : null;
-      activeQty = qty; remQty = qty; activeEntryTime = c.time; realizedPartialPnl = 0; partialHit = false; stage2Hit = false; slAdjusted = false;
+      posDir = -1; activeEntry = entryPx; activeSL = slPx; activeSlDist = slDist;
+      activeQty = qty; activeEntryTime = c.time; beHit = false; stage2Hit = false; slAdjusted = false;
       sellArmed = false;
 
       markers.push({ time: c.time, position: "aboveBar", color: "#ef4444", shape: "arrowDown", text: "SELL" });
@@ -545,8 +520,7 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
         time: c.time,
         price: entryPx,
         sl: slPx,
-        tp1: entryPx - slDist * cfg.partialTpR,
-        msg: `[${cfg.symbol}] SELL @ ${fPx(entryPx)} | SL: ${fPx(slPx)} | TP1(50%): ${fPx(entryPx - slDist * cfg.partialTpR)} | Risk: $${cfg.riskPerTradeUsd.toFixed(2)}`,
+        msg: `[${cfg.symbol}] SELL @ ${fPx(entryPx)} | SL: ${fPx(slPx)} | Max Loss: $${cfg.riskPerTradeUsd.toFixed(2)} | Exit: Trail SL`,
       });
     } else if (buyTrigger) {
       const entryPx = c.close;
@@ -554,10 +528,9 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
       const slDist = entryPx - slPx;
       const denom = slDist + entryPx * (cfg.feePct / 100);
       const qty = denom > 0 ? cfg.riskPerTradeUsd / denom : 0;
-      const tpPx = entryPx + slDist * cfg.rrRatio;
 
-      posDir = 1; activeEntry = entryPx; activeSL = slPx; activeSlDist = slDist; activeTP = cfg.useFixedTp ? tpPx : null;
-      activeQty = qty; remQty = qty; activeEntryTime = c.time; realizedPartialPnl = 0; partialHit = false; stage2Hit = false; slAdjusted = false;
+      posDir = 1; activeEntry = entryPx; activeSL = slPx; activeSlDist = slDist;
+      activeQty = qty; activeEntryTime = c.time; beHit = false; stage2Hit = false; slAdjusted = false;
       buyArmed = false;
 
       markers.push({ time: c.time, position: "belowBar", color: "#22c55e", shape: "arrowUp", text: "BUY" });
@@ -569,8 +542,7 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
         time: c.time,
         price: entryPx,
         sl: slPx,
-        tp1: entryPx + slDist * cfg.partialTpR,
-        msg: `[${cfg.symbol}] BUY @ ${fPx(entryPx)} | SL: ${fPx(slPx)} | TP1(50%): ${fPx(entryPx + slDist * cfg.partialTpR)} | Risk: $${cfg.riskPerTradeUsd.toFixed(2)}`,
+        msg: `[${cfg.symbol}] BUY @ ${fPx(entryPx)} | SL: ${fPx(slPx)} | Max Loss: $${cfg.riskPerTradeUsd.toFixed(2)} | Exit: Trail SL`,
       });
     } else if (posDir !== 0 && activeSL !== null) {
       // Opposite Confirmed Setup Exit
@@ -582,9 +554,9 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
       if (oppClosed) {
         const exitPrice = c.close;
         const dirName = posDir === -1 ? "SELL" : "BUY";
-        const grossRem = posDir === -1 ? (activeEntry - exitPrice) * remQty : (exitPrice - activeEntry) * remQty;
-        const feeRem = (activeEntry + exitPrice) * remQty * (cfg.feePct / 200);
-        const totalPnl = realizedPartialPnl + (grossRem - feeRem);
+        const gross = posDir === -1 ? (activeEntry - exitPrice) * activeQty : (exitPrice - activeEntry) * activeQty;
+        const fee = (activeEntry + exitPrice) * activeQty * (cfg.feePct / 200);
+        const totalPnl = gross - fee;
 
         trades.push({ symbol: cfg.symbol, dir: dirName, entryTime: activeEntryTime, exitTime: c.time, entry: activeEntry, exit: exitPrice, reason: "OPP CONF EXIT", pnl: totalPnl, win: totalPnl > 0 });
         markers.push({ time: c.time, position: posDir === -1 ? "belowBar" : "aboveBar", color: "#facc15", shape: "circle", text: "OPP EXIT" });
@@ -598,8 +570,8 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
           pnl: totalPnl,
           msg: `[${cfg.symbol}] ${dirName} CLOSED (OPP CONF) @ ${fPx(exitPrice)} | PnL: ${totalPnl >= 0 ? "+" : ""}$${totalPnl.toFixed(2)}`,
         });
-        posDir = 0; activeEntry = null; activeSL = null; activeSlDist = null; activeTP = null;
-        activeQty = 0; remQty = 0; realizedPartialPnl = 0; partialHit = false; stage2Hit = false; slAdjusted = false;
+        posDir = 0; activeEntry = null; activeSL = null; activeSlDist = null;
+        activeQty = 0; beHit = false; stage2Hit = false; slAdjusted = false;
         lastCloseBar = i;
         continue;
       }
@@ -651,7 +623,7 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
     state: {
       sellArmed, lastHighPrice, lowestGreenOp, greenCount,
       buyArmed, lastLowPrice, highestRedOp, redCount,
-      posDir, activeEntry, activeSL, activeTP, activeSlDist, activeQty, remQty, realizedPartialPnl, partialHit, slAdjusted,
+      posDir, activeEntry, activeSL, activeSlDist, activeQty, beHit, stage2Hit, slAdjusted,
       checks: latestChecks,
     },
     stats: { totalTrades, wins, losses, winRate, profitFactor, netPnl },
