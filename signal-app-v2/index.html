@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#070b14" />
+  <title>HL Open Pro v2 — 6-Coin High-Win-Rate Scanner</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+  <div id="toastContainer" class="toast-container"></div>
+
+  <!-- Topbar -->
+  <header class="topbar">
+    <div class="brand">
+      <img src="./icon.svg" alt="v2" class="brand-icon" />
+      <div>
+        <div class="brand-title">HL Open Pro <span class="v2-pill">v2 PRO</span></div>
+        <div class="ws-status"><span id="wsDot" class="dot dot-wait"></span><span id="wsText">Connecting 6 coins...</span></div>
+      </div>
+    </div>
+
+    <div class="ticker-group">
+      <div id="livePrice" class="live-price">BTC $--.--</div>
+      <select id="tfSelect" class="ctrl-select" aria-label="Timeframe">
+        <option value="1m">1m (HTF 5m)</option>
+        <option value="3m">3m (HTF 15m)</option>
+        <option value="5m" selected>5m (HTF 15m)</option>
+        <option value="15m">15m (HTF 1h)</option>
+      </select>
+      <select id="minConfSelect" class="ctrl-select" aria-label="Min Confirmations">
+        <option value="8" selected>Min 8/8 Conf</option>
+        <option value="7">Min 7/8 Conf</option>
+        <option value="6">Min 6/8 Conf</option>
+      </select>
+      <select id="exitModeSelect" class="ctrl-select" aria-label="Exit Mode">
+        <option value="hybrid" selected>Exit: Hybrid</option>
+        <option value="opp_conf">Exit: Opp Conf</option>
+        <option value="trail">Exit: Trail SL</option>
+      </select>
+    </div>
+
+    <div class="actions">
+      <select id="refreshSelect" class="ctrl-select" aria-label="Auto Refresh">
+        <option value="5">🔄 5s</option>
+        <option value="10" selected>🔄 10s</option>
+        <option value="30">🔄 30s</option>
+        <option value="0">🔄 OFF</option>
+      </select>
+      <button id="btnRefreshNow" class="btn">↻ Sync</button>
+      <button id="btnSound" class="btn">🔊 Sound</button>
+      <button id="btnNotify" class="btn">🔔 Alerts</button>
+      <button id="btnSettings" class="btn">⚙ Settings</button>
+      <button id="btnInstall" class="btn btn-primary" style="display:none;">📲 Install</button>
+    </div>
+  </header>
+
+  <!-- 6-Coin Live Scanner Strip -->
+  <section id="scannerStrip" class="scanner-strip"></section>
+
+  <!-- Combined Portfolio Performance Strip -->
+  <section class="stats-strip">
+    <div class="stat-box">
+      <span class="stat-lbl">6-Coin Win Rate</span>
+      <span id="statWinRate" class="stat-val">-</span>
+      <span id="statTrades" class="stat-sub">0W / 0L</span>
+    </div>
+    <div class="stat-box">
+      <span class="stat-lbl">Profit Factor</span>
+      <span id="statPF" class="stat-val">-</span>
+      <span class="stat-sub">50% TP1 + BE+ + S2</span>
+    </div>
+    <div class="stat-box">
+      <span class="stat-lbl">Net PnL ($3 Risk)</span>
+      <span id="statPnl" class="stat-val">$0.00</span>
+      <span class="stat-sub">Last 500 Bars / Coin</span>
+    </div>
+    <div class="stat-box stat-pos">
+      <span class="stat-lbl">Selected Coin Status</span>
+      <span id="posBadge" class="badge badge-flat">FLAT</span>
+      <span class="stat-sub">Entry: <b id="posEntry">-</b> | SL: <b id="posSL">-</b></span>
+    </div>
+  </section>
+
+  <!-- Main Workspace -->
+  <main class="main-grid">
+    <section class="chart-panel">
+      <div class="panel-header">
+        <span id="activeCoinTitle">BTCUSDT (5m + 15m HTF)</span>
+        <div class="legend">
+          <span class="leg"><i style="background:#f97316"></i>G-OPEN</span>
+          <span class="leg"><i style="background:#06b6d4"></i>R-OPEN</span>
+          <span class="leg"><i style="background:#84cc16"></i>TP1 50%</span>
+          <span class="leg"><i style="background:#38bdf8"></i>EMA 21</span>
+          <span class="leg"><i style="background:#f8fafc"></i>EMA 50</span>
+        </div>
+      </div>
+      <div id="chart" class="chart-box"></div>
+    </section>
+
+    <aside class="side-panel">
+      <div class="card card-sell">
+        <div class="card-head">
+          <span class="card-title">SELL Setup (Last High)</span>
+          <span id="sellStatus" class="card-status">WAITING</span>
+        </div>
+        <div class="kv-row">
+          <div><small>Last High</small><strong id="sellHigh">-</strong></div>
+          <div><small>Lowest Green Open</small><strong id="sellBreak" class="txt-orange">-</strong></div>
+        </div>
+        <div id="sellChecklist" class="checklist"></div>
+      </div>
+
+      <div class="card card-buy">
+        <div class="card-head">
+          <span class="card-title">BUY Setup (Last Low)</span>
+          <span id="buyStatus" class="card-status">WAITING</span>
+        </div>
+        <div class="kv-row">
+          <div><small>Last Low</small><strong id="buyLow">-</strong></div>
+          <div><small>Highest Red Open</small><strong id="buyBreak" class="txt-aqua">-</strong></div>
+        </div>
+        <div id="buyChecklist" class="checklist"></div>
+      </div>
+
+      <div class="card feed-card">
+        <div class="card-head">
+          <span class="card-title">All-6-Coins Signal Feed</span>
+          <span class="card-status">Tap to View</span>
+        </div>
+        <div id="signalFeed" class="signal-feed">
+          <div class="empty-feed">Loading 6 coins...</div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>HL Open Pro v2 Settings</h3>
+        <button id="btnCloseModal" class="btn-icon">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="cfg-section">
+          <h4>Profit-Booster Exit Rules</h4>
+          <div class="cfg-grid">
+            <label><input type="checkbox" id="cfg_usePartialTp" /> 50% Partial TP1</label>
+            <label>TP1 Target (R) <input type="number" id="cfg_partialTpR" step="0.1" min="0.5" /></label>
+            <label><input type="checkbox" id="cfg_useAutoBe" /> Auto BE+ on TP1</label>
+            <label>BE+ Offset (R) <input type="number" id="cfg_beLockR" step="0.05" min="0" /></label>
+            <label><input type="checkbox" id="cfg_useStage2Lock" /> Stage-2 Profit Lock</label>
+            <label>Stage-2 Trigger (R) <input type="number" id="cfg_stage2TriggerR" step="0.2" min="1.2" /></label>
+            <label>Stage-2 Lock (R) <input type="number" id="cfg_stage2LockR" step="0.1" min="0.3" /></label>
+            <label><input type="checkbox" id="cfg_useTrailSl" /> Trail SL on New Setup</label>
+          </div>
+        </div>
+        <div class="cfg-section">
+          <h4>Risk & Chop Guards</h4>
+          <div class="cfg-grid">
+            <label>Risk per Trade ($) <input type="number" id="cfg_riskPerTradeUsd" step="0.5" min="0.5" /></label>
+            <label>SL Buffer (ATR) <input type="number" id="cfg_slAtrBuf" step="0.05" min="0" /></label>
+            <label>Min EMA Sep (ATR) <input type="number" id="cfg_minEmaSepAtr" step="0.05" min="0" /></label>
+            <label>Min ADX <input type="number" id="cfg_adxMin" step="1" min="10" /></label>
+            <label><input type="checkbox" id="cfg_useHtfTrend" /> HTF EMA 50 Trend</label>
+            <label><input type="checkbox" id="cfg_useRibbonConf" /> EMA 21/50 Ribbon</label>
+            <label><input type="checkbox" id="cfg_useAdxConf" /> ADX + DI Filter</label>
+            <label><input type="checkbox" id="cfg_useVolConf" /> Volume Surge</label>
+            <label><input type="checkbox" id="cfg_useVwapConf" /> VWAP Filter</label>
+            <label><input type="checkbox" id="cfg_requireLowAfterHigh" /> BUY: Low After High Only</label>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button id="btnResetSettings" class="btn">Reset Defaults</button>
+        <button id="btnSaveSettings" class="btn btn-primary">Save & Apply</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./js/app_v2.js"></script>
+</body>
+</html>

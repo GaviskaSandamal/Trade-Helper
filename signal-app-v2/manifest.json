@@ -1,0 +1,10 @@
+{
+  "name": "HL Open Pro v2 — 6-Coin Signal Scanner",
+  "short_name": "HL Pro v2",
+  "description": "6-Coin Live Binance Signal Scanner with 50% Partial TP1, BE+, Stage-2 Lock & Trailing SL",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#070b14",
+  "theme_color": "#070b14",
+  "icons": [{ "src": "./icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}
