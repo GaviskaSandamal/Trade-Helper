@@ -1,14 +1,197 @@
 import { MultiCoinBinanceFeed } from "./binance_multi.js";
-import { DEFAULT_CONFIG_V2, SCANNER_SYMBOLS, runStrategyV2 } from "./strategy_v2.js";
+import { DEFAULT_COIN_LOTS, DEFAULT_CONFIG_V2, SCANNER_SYMBOLS, runStrategyV2 } from "./strategy_v2.js";
 import { alerts } from "./alerts.js";
 
 const STORAGE_KEY = "st_v2_config";
+const TG_STORAGE_KEY = "st_v2_tg_config";
+const NTFY_STORAGE_KEY = "st_v2_ntfy_config";
+const DEFAULT_TG = {
+  enabled: false,
+  botToken: "",
+  chatId: "",
+  notifyEntry: true,
+  notifyBe: true,
+  notifyTrail: true,
+  notifyClose: true,
+};
+const DEFAULT_NTFY = {
+  enabled: false,
+  topic: "",
+  serverUrl: "https://ntfy.sh",
+  notifyEntry: true,
+  notifyBe: true,
+  notifyTrail: true,
+  notifyClose: true,
+};
+
+let ntfyConfig = (() => {
+  try {
+    return { ...DEFAULT_NTFY, ...JSON.parse(localStorage.getItem(NTFY_STORAGE_KEY) || "{}") };
+  } catch {
+    return { ...DEFAULT_NTFY };
+  }
+})();
+
+async function loadServerNtfyConfig() {
+  try {
+    const res = await fetch("./api/ntfy/config", { cache: "no-store" });
+    if (res.ok) {
+      const json = await res.json();
+      if (json.ok && json.config) {
+        ntfyConfig = { ...DEFAULT_NTFY, ...json.config };
+        localStorage.setItem(NTFY_STORAGE_KEY, JSON.stringify(ntfyConfig));
+      }
+    }
+  } catch (_) {}
+}
+loadServerNtfyConfig();
+
+async function sendNtfyAlertForEvent(ev) {
+  if (!ntfyConfig.enabled || !ntfyConfig.topic) return;
+  if ((ev.type === "BUY" || ev.type === "SELL") && !ntfyConfig.notifyEntry) return;
+  if (ev.type === "TP1" && !ntfyConfig.notifyBe) return;
+  if (ev.type === "SL_ADJ" && !ntfyConfig.notifyTrail) return;
+  if (ev.type === "CLOSE" && !ntfyConfig.notifyClose) return;
+
+  const titleMap = {
+    BUY: `NEW BUY - ${ev.symbol} (${config.tf})`,
+    SELL: `NEW SELL - ${ev.symbol} (${config.tf})`,
+    TP1: `MOVE SL TO BE+ - ${ev.symbol} (${config.tf})`,
+    SL_ADJ: `TRAIL SL UPDATE - ${ev.symbol} (${config.tf})`,
+    CLOSE: `TRADE CLOSED - ${ev.symbol} (${config.tf})`,
+  };
+  const tagsMap = {
+    BUY: "green_circle,chart_with_upwards_trend",
+    SELL: "red_circle,chart_with_downwards_trend",
+    TP1: "shield",
+    SL_ADJ: "triangular_ruler",
+    CLOSE: "white_check_mark",
+  };
+  const actionLine =
+    ev.type === "BUY" || ev.type === "SELL"
+      ? `XM Action: Open ${ev.type} on ${ev.symbol} & set SL`
+      : ev.type === "TP1"
+        ? `XM Action: Move SL to ${fmtPx(ev.price)} (BE+ Locked)`
+        : ev.type === "SL_ADJ"
+          ? `XM Action: Trail ${ev.dir} SL to ${fmtPx(ev.price)}`
+          : `XM Action: Confirm position closed on XM`;
+
+  try {
+    await fetch("./api/ntfy/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        topic: ntfyConfig.topic,
+        serverUrl: ntfyConfig.serverUrl || "https://ntfy.sh",
+        title: titleMap[ev.type] || `${ev.type} - ${ev.symbol}`,
+        message: `${ev.msg}\n${actionLine}\nTime: ${fmtDateTime(ev.time)}`,
+        priority: ev.type === "SL_ADJ" ? "default" : "high",
+        tags: tagsMap[ev.type] || "bell",
+      }),
+    });
+  } catch (_) {}
+}
+
+let tgConfig = (() => {
+  try {
+    return { ...DEFAULT_TG, ...JSON.parse(localStorage.getItem(TG_STORAGE_KEY) || "{}") };
+  } catch {
+    return { ...DEFAULT_TG };
+  }
+})();
+
+async function loadServerTelegramConfig() {
+  try {
+    const res = await fetch("./api/telegram/config", { cache: "no-store" });
+    if (res.ok) {
+      const json = await res.json();
+      if (json.ok && json.config) {
+        ntfyConfig = {
+    enabled: document.getElementById("cfg_ntfyEnabled").checked,
+    notifyEntry: document.getElementById("cfg_ntfyEntry").checked,
+    notifyBe: document.getElementById("cfg_ntfyBe").checked,
+    notifyTrail: document.getElementById("cfg_ntfyTrail").checked,
+    notifyClose: document.getElementById("cfg_ntfyClose").checked,
+    topic: document.getElementById("cfg_ntfyTopic").value.trim().replace(/[^a-zA-Z0-9_-]/g, ""),
+    serverUrl: "https://ntfy.sh",
+  };
+  localStorage.setItem(NTFY_STORAGE_KEY, JSON.stringify(ntfyConfig));
+  fetch("./api/ntfy/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(ntfyConfig),
+  }).catch(() => {});
+
+  tgConfig = { ...DEFAULT_TG, ...json.config };
+        localStorage.setItem(TG_STORAGE_KEY, JSON.stringify(tgConfig));
+      }
+    }
+  } catch (_) {}
+}
+loadServerTelegramConfig();
+
+function formatTelegramEvent(ev) {
+  const escHtml = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const icon =
+    ev.type === "BUY" ? "🟢"
+    : ev.type === "SELL" ? "🔴"
+    : ev.type === "TP1" ? "🛡️"
+    : ev.type === "SL_ADJ" ? "📐"
+    : "✅";
+  const titleMap = {
+    BUY: "NEW BUY ENTRY",
+    SELL: "NEW SELL ENTRY",
+    TP1: "MOVE SL → BE+",
+    SL_ADJ: "TRAIL SL UPDATE",
+    CLOSE: "TRADE CLOSED",
+  };
+  const title = titleMap[ev.type] || ev.type;
+  const actionLine =
+    ev.type === "BUY" || ev.type === "SELL"
+      ? `👉 <b>XM Action:</b> Open <b>${ev.type}</b> on <b>${ev.symbol}</b> &amp; set SL`
+      : ev.type === "TP1"
+        ? `👉 <b>XM Action:</b> Move SL to <b>${fmtPx(ev.price)}</b> (BE+ Locked)`
+        : ev.type === "SL_ADJ"
+          ? `👉 <b>XM Action:</b> Trail ${ev.dir} SL to <b>${fmtPx(ev.price)}</b>`
+          : `👉 <b>XM Action:</b> Confirm position closed on XM`;
+  return (
+    `${icon} <b>${title} • ${escHtml(ev.symbol)} (${escHtml(config.tf)})</b>\n` +
+    `${escHtml(ev.msg)}\n` +
+    `${actionLine}\n` +
+    `🕒 ${fmtDateTime(ev.time)}`
+  );
+}
+
+async function sendTelegramAlertForEvent(ev) {
+  if (!tgConfig.enabled || !tgConfig.botToken || !tgConfig.chatId) return;
+  if ((ev.type === "BUY" || ev.type === "SELL") && !tgConfig.notifyEntry) return;
+  if (ev.type === "TP1" && !tgConfig.notifyBe) return;
+  if (ev.type === "SL_ADJ" && !tgConfig.notifyTrail) return;
+  if (ev.type === "CLOSE" && !tgConfig.notifyClose) return;
+
+  try {
+    await fetch("./api/telegram/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        botToken: tgConfig.botToken,
+        chatId: tgConfig.chatId,
+        text: formatTelegramEvent(ev),
+      }),
+    });
+  } catch (_) {}
+}
 
 function loadConfig() {
   try {
-    return { ...DEFAULT_CONFIG_V2, ...JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}") };
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+    return {
+      ...DEFAULT_CONFIG_V2,
+      ...saved,
+      coinLots: { ...DEFAULT_COIN_LOTS, ...(saved.coinLots || {}) },
+    };
   } catch {
-    return { ...DEFAULT_CONFIG_V2 };
+    return { ...DEFAULT_CONFIG_V2, coinLots: { ...DEFAULT_COIN_LOTS } };
   }
 }
 
@@ -21,6 +204,9 @@ let resultsBySym = {};
 let knownEventIds = new Set();
 let historyInitialized = false;
 let deferredInstallPrompt = null;
+const syncedTradeSigs = new Map();
+let tradeSyncInFlight = false;
+let totalSavedTradesOnDisk = 0;
 
 // ============================================================================
 // TradingView Lightweight Charts Setup (Candles + SuperTrend Up/Dn + EMA 200)
@@ -68,6 +254,31 @@ const fmtDateTime = (sec) => {
   const d = new Date(sec * 1000);
   return `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${fmtTime(sec)}`;
 };
+const fmtUsd = (v) => `${v >= 0 ? "+" : "-"}$${Math.abs(v).toFixed(2)}`;
+const fmtQty = (q) => {
+  if (!q || Number.isNaN(q)) return "-";
+  return q >= 100 ? q.toFixed(1) : q >= 1 ? q.toFixed(3) : q.toFixed(5);
+};
+const fmtDuration = (entrySec) => {
+  if (!entrySec) return "-";
+  const diffMin = Math.max(0, Math.floor((Date.now() / 1000 - entrySec) / 60));
+  return fmtMins(diffMin);
+};
+const fmtMins = (diffMin) => {
+  if (diffMin === null || diffMin === undefined || Number.isNaN(diffMin)) return "-";
+  const d = Math.floor(diffMin / 1440);
+  const h = Math.floor((diffMin % 1440) / 60);
+  const m = diffMin % 60;
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+};
+const fmtIsoDateTime = (sec) => {
+  if (!sec) return "-";
+  const d = new Date(sec * 1000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
 
 function showToast(ev) {
   const box = document.getElementById("toastContainer");
@@ -93,6 +304,8 @@ function recomputeAndRender(data, updatedSym) {
   }
 
   let totTrades = 0, totWins = 0, totLosses = 0, totPnl = 0, totGrossP = 0, totGrossL = 0;
+  let totOpenPnl = 0;
+  let openTrades = [];
   let allEvents = [];
   for (const sym of SCANNER_SYMBOLS) {
     const r = resultsBySym[sym];
@@ -101,6 +314,17 @@ function recomputeAndRender(data, updatedSym) {
     totWins += r.stats.wins;
     totLosses += r.stats.losses;
     totPnl += r.stats.netPnl;
+    if (r.state.posDir !== 0 && r.state.openPnl !== null) {
+      totOpenPnl += r.state.openPnl;
+      openTrades.push({
+        sym,
+        dir: r.state.posDir,
+        beHit: r.state.beHit,
+        openPnl: r.state.openPnl,
+        openR: r.state.openR,
+        openPnlPct: r.state.openPnlPct,
+      });
+    }
     for (const t of r.trades) {
       if (t.pnl > 0) totGrossP += t.pnl;
       else totGrossL += Math.abs(t.pnl);
@@ -115,9 +339,53 @@ function recomputeAndRender(data, updatedSym) {
   document.getElementById("statWinRate").textContent = totTrades > 0 ? `${combWR.toFixed(1)}%` : "0%";
   document.getElementById("statTrades").textContent = `${totWins}W / ${totLosses}L (${totTrades} • 6 Coins)`;
   document.getElementById("statPF").textContent = totTrades > 0 ? combPF.toFixed(2) : "-";
+  document.getElementById("statPnlLabel").textContent =
+    config.sizingMode === "usd"
+      ? `Net PnL ($${config.positionSizeUsd} • SL ≤ $${config.maxLossUsd})`
+      : `Net PnL (Per-Coin Lots • SL ≤ $${config.maxLossUsd})`;
   const pnlEl = document.getElementById("statPnl");
-  pnlEl.textContent = `${totPnl >= 0 ? "+" : ""}$${totPnl.toFixed(2)}`;
+  pnlEl.textContent = fmtUsd(totPnl);
   pnlEl.className = `stat-val ${totPnl >= 0 ? "up" : "down"}`;
+  const statOpenEl = document.getElementById("statOpenPnl");
+  if (openTrades.length > 0) {
+    statOpenEl.innerHTML = `Open: <b class="${totOpenPnl >= 0 ? "up" : "down"}">${fmtUsd(totOpenPnl)}</b> (${openTrades.length} active)`;
+  } else {
+    statOpenEl.textContent = "Open: $0.00 (0 active)";
+  }
+
+  // All Open Trades Mini-List inside Current Trade Profit Card
+  const openWrap = document.getElementById("openTradesWrap");
+  const openList = document.getElementById("openTradesList");
+  const openTotEl = document.getElementById("openTradesTotal");
+  if (openTrades.length > 0) {
+    openWrap.style.display = "block";
+    openTotEl.textContent = fmtUsd(totOpenPnl);
+    openTotEl.className = totOpenPnl >= 0 ? "up" : "down";
+    openList.innerHTML = openTrades.map((ot) => {
+      const isSel = ot.sym === activeSymbol;
+      const dirCls = ot.dir === 1 ? "tag-buy" : "tag-sell";
+      const dirTxt = ot.dir === 1 ? (ot.beHit ? "BUY BE+" : "BUY") : (ot.beHit ? "SELL BE+" : "SELL");
+      const pnlCls = ot.openPnl >= 0 ? "up" : "down";
+      return `
+        <button class="open-trade-row ${isSel ? "active" : ""}" data-sym="${ot.sym}">
+          <span class="open-trade-left"><span>${ot.sym.replace("USDT", "")}</span><span class="chip-tag ${dirCls}">${dirTxt}</span></span>
+          <span class="open-trade-pnl ${pnlCls}">${fmtUsd(ot.openPnl)} (${ot.openR >= 0 ? "+" : ""}${ot.openR.toFixed(2)}R)</span>
+        </button>
+      `;
+    }).join("");
+    openList.querySelectorAll(".open-trade-row").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        activeSymbol = btn.dataset.sym;
+        config.symbol = activeSymbol;
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+        renderActiveCoin(true);
+        recomputeAndRender(lastData, null);
+      });
+    });
+  } else {
+    openWrap.style.display = "none";
+    openList.innerHTML = "";
+  }
 
   // 6-Coin Scanner Strip
   const scannerEl = document.getElementById("scannerStrip");
@@ -135,11 +403,9 @@ function recomputeAndRender(data, updatedSym) {
       : st.stTrend === 1 ? `<span class="chip-tag tag-buy">ST UP</span>`
       : `<span class="chip-tag tag-sell">ST DN</span>`;
     let subHtml = `${r.stats.wins}W/${r.stats.losses}L • ${r.stats.netPnl >= 0 ? "+" : ""}$${r.stats.netPnl.toFixed(1)}`;
-    if (st.posDir !== 0 && st.activeEntry && st.activeQty) {
-      const openPnl =
-        (st.posDir === 1 ? r.lastPrice - st.activeEntry : st.activeEntry - r.lastPrice) * st.activeQty -
-        (st.activeEntry + r.lastPrice) * st.activeQty * (config.feePct / 200);
-      subHtml = `Live: <b class="${openPnl >= 0 ? "up" : "down"}">${openPnl >= 0 ? "+" : ""}$${openPnl.toFixed(2)}</b>`;
+    if (st.posDir !== 0 && st.openPnl !== null) {
+      const rTxt = st.openR !== null ? ` (${st.openR >= 0 ? "+" : ""}${st.openR.toFixed(1)}R)` : "";
+      subHtml = `Live: <b class="${st.openPnl >= 0 ? "up" : "down"}">${fmtUsd(st.openPnl)}${rTxt}</b>`;
     }
     return `
       <button class="coin-chip ${isSel ? "active" : ""}" data-sym="${sym}">
@@ -188,8 +454,122 @@ function recomputeAndRender(data, updatedSym) {
         knownEventIds.add(ev.id);
         alerts.notify(`${ev.type} • ${ev.symbol} (${config.tf})`, ev.msg, ev.type);
         showToast(ev);
+        sendNtfyAlertForEvent(ev);
+        sendTelegramAlertForEvent(ev);
       }
     }
+  }
+
+  if (reportModal && reportModal.classList.contains("open")) {
+    renderReportModal();
+  }
+
+  syncTradesToFile();
+}
+
+async function syncTradesToFile() {
+  if (tradeSyncInFlight) return;
+  const toSync = [];
+  for (const sym of SCANNER_SYMBOLS) {
+    const r = resultsBySym[sym];
+    if (!r || !r.ready) continue;
+
+    for (const t of r.trades || []) {
+      const src = t.source || "ST";
+      const id = `${t.symbol}-${config.tf}-${config.strategyMode}-${src}-${t.dir}-${t.entryTime}`;
+      const sig = `CLOSED|${t.exitTime}|${t.reason}|${Number(t.pnl).toFixed(2)}`;
+      if (syncedTradeSigs.get(id) === sig) continue;
+      toSync.push({
+        id,
+        sig,
+        payload: {
+          id,
+          status: "CLOSED",
+          symbol: t.symbol,
+          tf: config.tf,
+          strategyMode: config.strategyMode,
+          source: src,
+          dir: t.dir,
+          entryTime: t.entryTime,
+          exitTime: t.exitTime,
+          durationMin: t.durationMin ?? 0,
+          entry: t.entry,
+          exit: t.exit,
+          sl: null,
+          tp: null,
+          qty: t.qty,
+          notionalUsd: t.notionalUsd,
+          riskUsd: t.riskUsd,
+          fee: t.fee,
+          pctMove: t.pctMove,
+          rMult: t.rMult,
+          reason: t.reason,
+          pnl: t.pnl,
+        },
+      });
+    }
+
+    const st = r.state;
+    if (st.posDir !== 0 && st.activeEntryTime) {
+      const dirName = st.posDir === 1 ? "BUY" : "SELL";
+      const src = st.activeSource || "ST";
+      const id = `${sym}-${config.tf}-${config.strategyMode}-${src}-${dirName}-${st.activeEntryTime}`;
+      const slStr = st.activeSL !== null ? Number(st.activeSL).toFixed(5) : "";
+      const sig = `OPEN|${slStr}|${st.beHit ? 1 : 0}`;
+      if (syncedTradeSigs.get(id) !== sig) {
+        toSync.push({
+          id,
+          sig,
+          payload: {
+            id,
+            status: "OPEN",
+            symbol: sym,
+            tf: config.tf,
+            strategyMode: config.strategyMode,
+            source: src,
+            dir: dirName,
+            entryTime: st.activeEntryTime,
+            exitTime: null,
+            durationMin: Math.max(0, Math.round((Date.now() / 1000 - st.activeEntryTime) / 60)),
+            entry: st.activeEntry,
+            exit: r.lastPrice,
+            sl: st.activeSL,
+            tp: st.activeTP,
+            qty: st.activeQty,
+            notionalUsd: st.notionalUsd,
+            riskUsd: st.activeRiskUsd,
+            fee: (st.activeEntry + r.lastPrice) * st.activeQty * (config.feePct / 200),
+            pctMove: st.openPnlPct ?? 0,
+            rMult: st.openR ?? 0,
+            reason: st.beHit ? "OPEN (BE+)" : "OPEN",
+            pnl: st.openPnl ?? 0,
+          },
+        });
+      }
+    }
+  }
+
+  if (!toSync.length) return;
+  tradeSyncInFlight = true;
+  try {
+    const res = await fetch("./api/trades/sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trades: toSync.map((x) => x.payload) }),
+    });
+    if (res.ok) {
+      const json = await res.json();
+      for (const item of toSync) syncedTradeSigs.set(item.id, item.sig);
+      if (typeof json.totalSaved === "number") {
+        totalSavedTradesOnDisk = json.totalSaved;
+        const btn = document.getElementById("btnDownloadSavedLog");
+        if (btn) btn.textContent = `💾 Saved Log (${totalSavedTradesOnDisk})`;
+      }
+    }
+  } catch (_) {
+    // Ignore when opened without local Node server
+  } finally {
+    tradeSyncInFlight = false;
   }
 }
 
@@ -198,7 +578,8 @@ function renderActiveCoin(fit) {
   const d = lastData[activeSymbol];
   if (!r || !r.ready || !d) return;
 
-  document.getElementById("activeCoinTitle").textContent = `${activeSymbol} • SuperTrend (${config.stPeriod}, ${config.stMult}) • ${config.tf}`;
+  const modeLabel = config.strategyMode === "liquidity" ? "Liquidity Sweep (BSL/SSL)" : config.strategyMode === "both" ? `ST(${config.stPeriod},${config.stMult}) + Liquidity` : `SuperTrend (${config.stPeriod}, ${config.stMult})`;
+  document.getElementById("activeCoinTitle").textContent = `${activeSymbol} • ${modeLabel} • ${config.tf}`;
   const priceEl = document.getElementById("livePrice");
   priceEl.textContent = `${activeSymbol.replace("USDT", "")} $${fmtPx(r.lastPrice)}`;
   priceEl.className = `live-price ${r.lastPrice >= r.prevPrice ? "up" : "down"}`;
@@ -211,30 +592,99 @@ function renderActiveCoin(fit) {
 
   clearPriceLines();
   const st = r.state;
+  if (config.strategyMode === "liquidity" || config.strategyMode === "both") {
+    if (st.nearestBsl !== null) addPriceLine(st.nearestBsl, "BSL (SELL LIQ)", "#f59e0b", LightweightCharts.LineStyle.Dotted, 1);
+    if (st.nearestSsl !== null) addPriceLine(st.nearestSsl, "SSL (BUY LIQ)", "#06b6d4", LightweightCharts.LineStyle.Dotted, 1);
+  }
   if (st.posDir !== 0) {
-    addPriceLine(st.activeEntry, "ENTRY", "#94a3b8", LightweightCharts.LineStyle.Dashed, 1);
-    addPriceLine(st.activeSL, st.beHit ? "BE+ / TRAIL SL" : "ST SL", st.beHit ? "#06b6d4" : "#ef4444", LightweightCharts.LineStyle.Solid, 2);
+    addPriceLine(st.activeEntry, st.activeSource === "LIQ" ? "LIQ ENTRY" : "ENTRY", "#94a3b8", LightweightCharts.LineStyle.Dashed, 1);
+    addPriceLine(st.activeSL, st.beHit ? "BE+ / TRAIL SL" : (st.activeSource === "LIQ" ? "LIQ SL" : "ST SL"), st.beHit ? "#06b6d4" : "#ef4444", LightweightCharts.LineStyle.Solid, 2);
+    if (st.activeTP !== null) addPriceLine(st.activeTP, `LIQ TP (${config.liqTpR}R)`, "#22c55e", LightweightCharts.LineStyle.Dashed, 2);
   }
 
-  // Position Badge
+  // Position Badge & Top Strip Current Trade Profit
   const posBadge = document.getElementById("posBadge");
-  if (st.posDir === 1) { posBadge.textContent = st.beHit ? "IN BUY (BE+)" : "IN BUY"; posBadge.className = "badge badge-buy"; }
-  else if (st.posDir === -1) { posBadge.textContent = st.beHit ? "IN SELL (BE+)" : "IN SELL"; posBadge.className = "badge badge-sell"; }
-  else { posBadge.textContent = `${activeSymbol.replace("USDT", "")} FLAT`; posBadge.className = "badge badge-flat"; }
+  const ctStatusBadge = document.getElementById("ctStatusBadge");
+  const srcPrefix = st.activeSource === "LIQ" ? "LIQ " : "";
+  const badgeText =
+    st.posDir === 1 ? (st.beHit ? `${srcPrefix}BUY (BE+)` : `IN ${srcPrefix}BUY`)
+    : st.posDir === -1 ? (st.beHit ? `${srcPrefix}SELL (BE+)` : `IN ${srcPrefix}SELL`)
+    : `${activeSymbol.replace("USDT", "")} FLAT`;
+  const badgeCls = st.posDir === 1 ? "badge badge-buy" : st.posDir === -1 ? "badge badge-sell" : "badge badge-flat";
+  posBadge.textContent = badgeText;
+  posBadge.className = badgeCls;
+  ctStatusBadge.textContent = badgeText;
+  ctStatusBadge.className = badgeCls;
 
   document.getElementById("posEntry").textContent = st.posDir !== 0 ? `$${fmtPx(st.activeEntry)}` : "-";
   document.getElementById("posSL").textContent = st.posDir !== 0 ? `$${fmtPx(st.activeSL)}` : "-";
+  const posLockedEl = document.getElementById("posLocked");
   const livePnlEl = document.getElementById("posLivePnl");
-  if (st.posDir !== 0 && st.activeEntry && st.activeQty) {
-    const gross = (st.posDir === 1 ? r.lastPrice - st.activeEntry : st.activeEntry - r.lastPrice) * st.activeQty;
-    const fee = (st.activeEntry + r.lastPrice) * st.activeQty * (config.feePct / 200);
-    const openPnl = gross - fee;
-    const rMult = config.maxLossUsd > 0 ? openPnl / config.maxLossUsd : 0;
-    livePnlEl.textContent = `${openPnl >= 0 ? "+" : ""}$${openPnl.toFixed(2)} (${rMult >= 0 ? "+" : ""}${rMult.toFixed(2)}R)`;
-    livePnlEl.className = openPnl >= 0 ? "up" : "down";
+  const tradeCard = document.getElementById("currentTradeCard");
+  const ctActiveBody = document.getElementById("ctActiveBody");
+  const ctEmptyBody = document.getElementById("ctEmptyBody");
+
+  if (st.posDir !== 0 && st.openPnl !== null) {
+    const isProfit = st.openPnl >= 0;
+    const pnlText = fmtUsd(st.openPnl);
+    const rText = `${st.openR >= 0 ? "+" : ""}${st.openR.toFixed(2)}R`;
+    const pctText = `${st.openPnlPct >= 0 ? "+" : ""}${st.openPnlPct.toFixed(2)}%`;
+
+    livePnlEl.textContent = `${pnlText} (${rText})`;
+    livePnlEl.className = `stat-val ${isProfit ? "up" : "down"}`;
+
+    if (st.lockedPnl !== null) {
+      posLockedEl.textContent = fmtUsd(st.lockedPnl);
+      posLockedEl.className = st.lockedPnl >= 0 ? "up" : "down";
+    } else {
+      posLockedEl.textContent = "-";
+      posLockedEl.className = "";
+    }
+
+    // Sidebar Current Trade Profit Card
+    tradeCard.className = `card card-trade ${isProfit ? "trade-profit" : "trade-loss"}`;
+    ctActiveBody.style.display = "block";
+    ctEmptyBody.style.display = "none";
+
+    const ctPnlUsd = document.getElementById("ctPnlUsd");
+    ctPnlUsd.textContent = pnlText;
+    ctPnlUsd.className = `trade-pnl-val ${isProfit ? "up" : "down"}`;
+
+    const ctPnlR = document.getElementById("ctPnlR");
+    ctPnlR.textContent = rText;
+    ctPnlR.className = `pill ${isProfit ? "pill-ok" : "pill-loss"}`;
+
+    const ctPnlPct = document.getElementById("ctPnlPct");
+    ctPnlPct.textContent = pctText;
+    ctPnlPct.className = `pill ${isProfit ? "pill-ok" : "pill-loss"}`;
+
+    document.getElementById("ctEntry").textContent = `$${fmtPx(st.activeEntry)}`;
+    const ctCurr = document.getElementById("ctCurrent");
+    ctCurr.textContent = `$${fmtPx(r.lastPrice)}`;
+    ctCurr.className = isProfit ? "up" : "down";
+    document.getElementById("ctSL").textContent = `$${fmtPx(st.activeSL)}`;
+
+    const ctLocked = document.getElementById("ctLocked");
+    if (st.lockedPnl !== null) {
+      ctLocked.textContent = fmtUsd(st.lockedPnl);
+      ctLocked.className = st.lockedPnl >= 0 ? "up" : "down";
+    } else {
+      ctLocked.textContent = "-";
+      ctLocked.className = "";
+    }
+
+    document.getElementById("ctSize").textContent = `${fmtQty(st.activeQty)} lot ($${st.notionalUsd.toFixed(0)})`;
+    document.getElementById("ctOpened").textContent = st.activeEntryTime ? `${fmtDateTime(st.activeEntryTime)} (${fmtDuration(st.activeEntryTime)})` : "-";
   } else {
-    livePnlEl.textContent = "-";
-    livePnlEl.className = "";
+    livePnlEl.textContent = "$0.00";
+    livePnlEl.className = "stat-val";
+    posLockedEl.textContent = "-";
+    posLockedEl.className = "";
+
+    tradeCard.className = "card card-trade";
+    ctActiveBody.style.display = "none";
+    ctEmptyBody.style.display = "block";
+    document.getElementById("ctEmptySym").textContent = activeSymbol;
   }
 
   // Selected Coin SuperTrend Info Card
@@ -244,7 +694,27 @@ function renderActiveCoin(fit) {
   document.getElementById("coinEma200").textContent = `${st.emaBias} ($${fmtPx(st.ema200)})`;
   document.getElementById("coinEma200").className = st.emaBias === "BULL" ? "up" : "down";
   document.getElementById("coinHtfSt").textContent = config.useHtfSt ? `${st.htfBias} (${config.htfTf})` : "OFF";
-  document.getElementById("coinStats").textContent = `${r.stats.wins}W / ${r.stats.losses}L • WR ${r.stats.winRate.toFixed(1)}% • PF ${r.stats.profitFactor.toFixed(2)} • ${r.stats.netPnl >= 0 ? "+" : ""}$${r.stats.netPnl.toFixed(2)}`;
+  const bslEl = document.getElementById("coinBsl");
+  const sslEl = document.getElementById("coinSsl");
+  if (st.nearestBsl !== null) {
+    const dist = ((st.nearestBsl - r.lastPrice) / r.lastPrice) * 100;
+    bslEl.textContent = `$${fmtPx(st.nearestBsl)} (+${dist.toFixed(2)}%)`;
+    bslEl.className = "txt-orange";
+  } else {
+    bslEl.textContent = "-";
+    bslEl.className = "";
+  }
+  if (st.nearestSsl !== null) {
+    const dist = ((r.lastPrice - st.nearestSsl) / r.lastPrice) * 100;
+    sslEl.textContent = `$${fmtPx(st.nearestSsl)} (-${dist.toFixed(2)}%)`;
+    sslEl.className = "txt-aqua";
+  } else {
+    sslEl.textContent = "-";
+    sslEl.className = "";
+  }
+  const lotTxt = config.sizingMode === "lots" ? `Lot: ${config.coinLots[activeSymbol] ?? 0} • ` : `Size: $${config.positionSizeUsd} • `;
+  const skipTxt = r.stats.skippedSignals > 0 ? ` • Skip: ${r.stats.skippedSignals}` : "";
+  document.getElementById("coinStats").textContent = `${lotTxt}${r.stats.wins}W / ${r.stats.losses}L • WR ${r.stats.winRate.toFixed(1)}% • PF ${r.stats.profitFactor.toFixed(2)} • ${r.stats.netPnl >= 0 ? "+" : ""}$${r.stats.netPnl.toFixed(2)}${skipTxt}`;
 
   if (fit) chart.timeScale().fitContent();
 }
@@ -272,11 +742,19 @@ function startFeed() {
 }
 
 const tfSel = document.getElementById("tfSelect");
+const modeSel = document.getElementById("strategyModeSelect");
 const filterSel = document.getElementById("filterPresetSelect");
 const refreshSel = document.getElementById("refreshSelect");
 tfSel.value = config.tf;
+modeSel.value = config.strategyMode || "supertrend";
 filterSel.value = config.useEma200 && config.useHtfSt ? "both" : config.useHtfSt ? "htf" : config.useEma200 ? "ema200" : "pure";
 refreshSel.value = String(refreshSec);
+
+modeSel.addEventListener("change", () => {
+  config.strategyMode = modeSel.value;
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+  recomputeAndRender(lastData, null);
+});
 
 tfSel.addEventListener("change", () => {
   config.tf = tfSel.value;
@@ -328,17 +806,125 @@ btnNotify.addEventListener("click", async () => {
 
 // Settings Modal
 const modal = document.getElementById("settingsModal");
+const cfgSizingModeEl = document.getElementById("cfg_sizingMode");
+const cfgUsdRowEl = document.getElementById("cfg_usdRow");
+const cfgLotsSecEl = document.getElementById("cfg_lotsSection");
+const syncSizingUi = () => {
+  const isLots = cfgSizingModeEl.value === "lots";
+  cfgLotsSecEl.style.display = isLots ? "block" : "none";
+  cfgUsdRowEl.style.display = isLots ? "none" : "flex";
+};
+cfgSizingModeEl.addEventListener("change", syncSizingUi);
+
 document.getElementById("btnSettings").addEventListener("click", () => {
   document.getElementById("cfg_stPeriod").value = config.stPeriod;
   document.getElementById("cfg_stMult").value = config.stMult;
   document.getElementById("cfg_emaLen").value = config.emaLen;
+  cfgSizingModeEl.value = config.sizingMode || "lots";
+  document.getElementById("cfg_positionSizeUsd").value = config.positionSizeUsd;
   document.getElementById("cfg_maxLossUsd").value = config.maxLossUsd;
   document.getElementById("cfg_beTriggerR").value = config.beTriggerR;
   document.getElementById("cfg_beLockR").value = config.beLockR;
   document.getElementById("cfg_useEma200").checked = Boolean(config.useEma200);
   document.getElementById("cfg_useHtfSt").checked = Boolean(config.useHtfSt);
   document.getElementById("cfg_useBe").checked = Boolean(config.useBe);
+  document.getElementById("cfg_liqPivotLen").value = config.liqPivotLen ?? 5;
+  document.getElementById("cfg_liqMinWickPct").value = Math.round((config.liqMinWickRatio ?? 0.35) * 100);
+  document.getElementById("cfg_liqSlBufferPct").value = config.liqSlBufferPct ?? 0.1;
+  document.getElementById("cfg_liqTpR").value = config.liqTpR ?? 2.0;
+  for (const sym of SCANNER_SYMBOLS) {
+    const inp = document.getElementById(`cfg_lot_${sym}`);
+    if (inp) inp.value = config.coinLots?.[sym] ?? DEFAULT_COIN_LOTS[sym];
+  }
+  document.getElementById("cfg_ntfyEnabled").checked = Boolean(ntfyConfig.enabled);
+  document.getElementById("cfg_ntfyEntry").checked = ntfyConfig.notifyEntry !== false;
+  document.getElementById("cfg_ntfyBe").checked = ntfyConfig.notifyBe !== false;
+  document.getElementById("cfg_ntfyTrail").checked = ntfyConfig.notifyTrail !== false;
+  document.getElementById("cfg_ntfyClose").checked = ntfyConfig.notifyClose !== false;
+  document.getElementById("cfg_ntfyTopic").value = ntfyConfig.topic || "";
+  const ntfyStatus = document.getElementById("ntfyTestStatus");
+  if (ntfyStatus) { ntfyStatus.textContent = ""; ntfyStatus.className = "tg-test-status"; }
+
+  document.getElementById("cfg_tgEnabled").checked = Boolean(tgConfig.enabled);
+  document.getElementById("cfg_tgEntry").checked = tgConfig.notifyEntry !== false;
+  document.getElementById("cfg_tgBe").checked = tgConfig.notifyBe !== false;
+  document.getElementById("cfg_tgTrail").checked = tgConfig.notifyTrail !== false;
+  document.getElementById("cfg_tgClose").checked = tgConfig.notifyClose !== false;
+  document.getElementById("cfg_tgToken").value = tgConfig.botToken || "";
+  document.getElementById("cfg_tgChatId").value = tgConfig.chatId || "";
+  const tgStatus = document.getElementById("tgTestStatus");
+  if (tgStatus) { tgStatus.textContent = ""; tgStatus.className = "tg-test-status"; }
+  syncSizingUi();
   modal.classList.add("open");
+});
+
+document.getElementById("btnTestNtfy").addEventListener("click", async () => {
+  const statusEl = document.getElementById("ntfyTestStatus");
+  const topic = document.getElementById("cfg_ntfyTopic").value.trim().replace(/[^a-zA-Z0-9_-]/g, "");
+  document.getElementById("cfg_ntfyTopic").value = topic;
+  if (!topic) {
+    statusEl.textContent = "Enter a Secret Topic name first (e.g. xm-signals-mysecret99).";
+    statusEl.className = "tg-test-status down";
+    return;
+  }
+  statusEl.textContent = "Sending test push...";
+  statusEl.className = "tg-test-status";
+  try {
+    const res = await fetch("./api/ntfy/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ topic }),
+    });
+    const rawText = await res.text();
+    let json = {};
+    try { json = JSON.parse(rawText); } catch (_) {}
+    if (res.ok && json.ok) {
+      statusEl.textContent = `✅ Push sent to "${topic}"! Check your ntfy phone app.`;
+      statusEl.className = "tg-test-status up";
+    } else {
+      statusEl.textContent = `❌ ${json.error || rawText || "Failed to send"}`;
+      statusEl.className = "tg-test-status down";
+    }
+  } catch (err) {
+    statusEl.textContent = "❌ Server unreachable. Run start_signal_app_v2.bat";
+    statusEl.className = "tg-test-status down";
+  }
+});
+
+document.getElementById("btnTestTelegram").addEventListener("click", async () => {
+  const statusEl = document.getElementById("tgTestStatus");
+  const botToken = document.getElementById("cfg_tgToken").value.trim();
+  const chatId = document.getElementById("cfg_tgChatId").value.trim();
+  if (!botToken || !chatId) {
+    statusEl.textContent = "Enter Bot Token & Chat ID first.";
+    statusEl.className = "tg-test-status down";
+    return;
+  }
+  statusEl.textContent = "Sending test message...";
+  statusEl.className = "tg-test-status";
+  try {
+    const res = await fetch("./api/telegram/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ botToken, chatId }),
+    });
+    const rawText = await res.text();
+    let json = {};
+    try { json = JSON.parse(rawText); } catch (_) {}
+    if (res.ok && json.ok) {
+      statusEl.textContent = "✅ Test message sent! Check Telegram.";
+      statusEl.className = "tg-test-status up";
+    } else if (res.status === 404) {
+      statusEl.textContent = "❌ Old server on port 3051. Restart start_signal_app_v2.bat";
+      statusEl.className = "tg-test-status down";
+    } else {
+      statusEl.textContent = `❌ ${json.error || rawText || "Failed to send"}`;
+      statusEl.className = "tg-test-status down";
+    }
+  } catch (err) {
+    statusEl.textContent = "❌ Server unreachable. Run start_signal_app_v2.bat";
+    statusEl.className = "tg-test-status down";
+  }
 });
 document.getElementById("btnCloseModal").addEventListener("click", () => modal.classList.remove("open"));
 modal.addEventListener("click", (e) => { if (e.target === modal) modal.classList.remove("open"); });
@@ -347,12 +933,59 @@ document.getElementById("btnSaveSettings").addEventListener("click", () => {
   config.stPeriod = parseInt(document.getElementById("cfg_stPeriod").value, 10) || 10;
   config.stMult = parseFloat(document.getElementById("cfg_stMult").value) || 3.0;
   config.emaLen = parseInt(document.getElementById("cfg_emaLen").value, 10) || 200;
+  config.sizingMode = cfgSizingModeEl.value || "lots";
+  config.positionSizeUsd = parseFloat(document.getElementById("cfg_positionSizeUsd").value) || 200;
   config.maxLossUsd = parseFloat(document.getElementById("cfg_maxLossUsd").value) || 6.0;
   config.beTriggerR = parseFloat(document.getElementById("cfg_beTriggerR").value) || 1.0;
   config.beLockR = parseFloat(document.getElementById("cfg_beLockR").value) || 0.15;
   config.useEma200 = document.getElementById("cfg_useEma200").checked;
   config.useHtfSt = document.getElementById("cfg_useHtfSt").checked;
   config.useBe = document.getElementById("cfg_useBe").checked;
+  config.liqPivotLen = parseInt(document.getElementById("cfg_liqPivotLen").value, 10) || 5;
+  config.liqMinWickRatio = (parseFloat(document.getElementById("cfg_liqMinWickPct").value) || 35) / 100;
+  const slBuf = parseFloat(document.getElementById("cfg_liqSlBufferPct").value);
+  config.liqSlBufferPct = Number.isFinite(slBuf) && slBuf >= 0 ? slBuf : 0.1;
+  const tpR = parseFloat(document.getElementById("cfg_liqTpR").value);
+  config.liqTpR = Number.isFinite(tpR) && tpR >= 0 ? tpR : 2.0;
+  config.coinLots = { ...DEFAULT_COIN_LOTS, ...(config.coinLots || {}) };
+  for (const sym of SCANNER_SYMBOLS) {
+    const inp = document.getElementById(`cfg_lot_${sym}`);
+    if (inp) {
+      const val = parseFloat(inp.value);
+      config.coinLots[sym] = Number.isFinite(val) && val >= 0 ? val : DEFAULT_COIN_LOTS[sym];
+    }
+  }
+  ntfyConfig = {
+    enabled: document.getElementById("cfg_ntfyEnabled").checked,
+    notifyEntry: document.getElementById("cfg_ntfyEntry").checked,
+    notifyBe: document.getElementById("cfg_ntfyBe").checked,
+    notifyTrail: document.getElementById("cfg_ntfyTrail").checked,
+    notifyClose: document.getElementById("cfg_ntfyClose").checked,
+    topic: document.getElementById("cfg_ntfyTopic").value.trim().replace(/[^a-zA-Z0-9_-]/g, ""),
+    serverUrl: "https://ntfy.sh",
+  };
+  localStorage.setItem(NTFY_STORAGE_KEY, JSON.stringify(ntfyConfig));
+  fetch("./api/ntfy/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(ntfyConfig),
+  }).catch(() => {});
+
+  tgConfig = {
+    enabled: document.getElementById("cfg_tgEnabled").checked,
+    notifyEntry: document.getElementById("cfg_tgEntry").checked,
+    notifyBe: document.getElementById("cfg_tgBe").checked,
+    notifyTrail: document.getElementById("cfg_tgTrail").checked,
+    notifyClose: document.getElementById("cfg_tgClose").checked,
+    botToken: document.getElementById("cfg_tgToken").value.trim(),
+    chatId: document.getElementById("cfg_tgChatId").value.trim(),
+  };
+  localStorage.setItem(TG_STORAGE_KEY, JSON.stringify(tgConfig));
+  fetch("./api/telegram/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(tgConfig),
+  }).catch(() => {});
   filterSel.value = config.useEma200 && config.useHtfSt ? "both" : config.useHtfSt ? "htf" : config.useEma200 ? "ema200" : "pure";
   localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
   modal.classList.remove("open");
@@ -360,13 +993,429 @@ document.getElementById("btnSaveSettings").addEventListener("click", () => {
 });
 
 document.getElementById("btnResetSettings").addEventListener("click", () => {
-  config = { ...DEFAULT_CONFIG_V2, symbol: activeSymbol };
+  config = { ...DEFAULT_CONFIG_V2, coinLots: { ...DEFAULT_COIN_LOTS }, symbol: activeSymbol };
   localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
   tfSel.value = config.tf;
+  modeSel.value = config.strategyMode;
   filterSel.value = "ema200";
   modal.classList.remove("open");
   startFeed();
 });
+
+// ============================================================================
+// Full Trade History & Performance Report Modal + CSV / HTML / Print Export
+// ============================================================================
+const reportModal = document.getElementById("reportModal");
+const repCoinFilter = document.getElementById("repCoinFilter");
+const repDirFilter = document.getElementById("repDirFilter");
+const repResFilter = document.getElementById("repResFilter");
+
+function buildReportData() {
+  const coinF = repCoinFilter.value;
+  const dirF = repDirFilter.value;
+  const resF = repResFilter.value;
+  const syms = coinF === "ALL" ? SCANNER_SYMBOLS : [coinF];
+
+  const closedTrades = [];
+  const openRows = [];
+  const coinRows = [];
+
+  for (const sym of syms) {
+    const r = resultsBySym[sym];
+    if (!r || !r.ready) continue;
+
+    const symTrades = (r.trades || []).filter((t) => {
+      if (dirF !== "ALL" && t.dir !== dirF) return false;
+      if (resF === "WIN" && !t.win) return false;
+      if (resF === "LOSS" && t.win) return false;
+      return true;
+    });
+    closedTrades.push(...symTrades);
+
+    const st = r.state;
+    let symOpenPnl = 0;
+    if (st.posDir !== 0 && st.openPnl !== null) {
+      const dirName = st.posDir === 1 ? "BUY" : "SELL";
+      const dirOk = dirF === "ALL" || dirF === dirName;
+      const resOk = resF === "ALL" || (resF === "WIN" && st.openPnl >= 0) || (resF === "LOSS" && st.openPnl < 0);
+      if (dirOk && resOk) {
+        symOpenPnl = st.openPnl;
+        const durationMin = st.activeEntryTime ? Math.max(0, Math.round((Date.now() / 1000 - st.activeEntryTime) / 60)) : 0;
+        openRows.push({
+          isOpen: true,
+          symbol: sym,
+          dir: dirName,
+          entryTime: st.activeEntryTime,
+          exitTime: null,
+          durationMin,
+          entry: st.activeEntry,
+          exit: r.lastPrice,
+          qty: st.activeQty,
+          notionalUsd: st.notionalUsd || 0,
+          fee: (st.activeEntry + r.lastPrice) * st.activeQty * (config.feePct / 200),
+          pctMove: st.openPnlPct ?? 0,
+          rMult: st.openR ?? 0,
+          reason: st.beHit ? "OPEN (BE+)" : "OPEN",
+          pnl: st.openPnl,
+          win: st.openPnl >= 0,
+        });
+      }
+    }
+
+    const sWins = symTrades.filter((t) => t.win).length;
+    const sLosses = symTrades.length - sWins;
+    const sGP = symTrades.filter((t) => t.pnl > 0).reduce((a, b) => a + b.pnl, 0);
+    const sGL = Math.abs(symTrades.filter((t) => t.pnl < 0).reduce((a, b) => a + b.pnl, 0));
+    const sClosedPnl = symTrades.reduce((a, b) => a + b.pnl, 0);
+    coinRows.push({
+      symbol: sym,
+      total: symTrades.length,
+      wins: sWins,
+      losses: sLosses,
+      winRate: symTrades.length > 0 ? (sWins / symTrades.length) * 100 : 0,
+      pf: sGL > 0 ? sGP / sGL : sGP > 0 ? 99.9 : 0,
+      closedPnl: sClosedPnl,
+      openPnl: symOpenPnl,
+      totalPnl: sClosedPnl + symOpenPnl,
+    });
+  }
+
+  // Sort closed trades newest first for display
+  closedTrades.sort((a, b) => (b.exitTime || 0) - (a.exitTime || 0));
+
+  // Compute equity curve & max drawdown chronologically
+  const chrono = [...closedTrades].sort((a, b) => (a.exitTime || 0) - (b.exitTime || 0));
+  let eq = 0, peak = 0, maxDD = 0;
+  for (const t of chrono) {
+    eq += t.pnl;
+    if (eq > peak) peak = eq;
+    const dd = peak - eq;
+    if (dd > maxDD) maxDD = dd;
+  }
+
+  const total = closedTrades.length;
+  const winsArr = closedTrades.filter((t) => t.win);
+  const lossArr = closedTrades.filter((t) => !t.win);
+  const wins = winsArr.length;
+  const losses = lossArr.length;
+  const grossP = winsArr.reduce((a, b) => a + b.pnl, 0);
+  const grossL = Math.abs(lossArr.reduce((a, b) => a + b.pnl, 0));
+  const netPnl = closedTrades.reduce((a, b) => a + b.pnl, 0);
+  const totalR = closedTrades.reduce((a, b) => a + (b.rMult ?? 0), 0);
+  const winRate = total > 0 ? (wins / total) * 100 : 0;
+  const pf = grossL > 0 ? grossP / grossL : grossP > 0 ? 99.9 : 0;
+  const avgWin = wins > 0 ? grossP / wins : 0;
+  const avgLoss = losses > 0 ? -grossL / losses : 0;
+  const bestTrade = total > 0 ? Math.max(...closedTrades.map((t) => t.pnl)) : 0;
+  const worstTrade = total > 0 ? Math.min(...closedTrades.map((t) => t.pnl)) : 0;
+  const openPnlTotal = openRows.reduce((a, b) => a + b.pnl, 0);
+
+  const firstTime = chrono.length ? chrono[0].entryTime : openRows[0]?.entryTime || null;
+  const lastTime = chrono.length ? chrono[chrono.length - 1].exitTime : null;
+
+  return {
+    coinF, dirF, resF,
+    closedTrades, openRows, coinRows,
+    summary: {
+      total, wins, losses, winRate, pf, netPnl, totalR,
+      avgWin, avgLoss, bestTrade, worstTrade, maxDD,
+      openPnlTotal, openCount: openRows.length,
+      firstTime, lastTime,
+    },
+  };
+}
+
+function renderReportModal() {
+  const data = buildReportData();
+  const s = data.summary;
+  const filterName = config.useEma200 && config.useHtfSt ? "EMA200+HTF" : config.useHtfSt ? "HTF ST" : config.useEma200 ? "EMA200" : "Pure ST";
+  const rangeStr = s.firstTime ? ` • ${fmtDateTime(s.firstTime)} → ${s.lastTime ? fmtDateTime(s.lastTime) : "Now"}` : "";
+  const sizingTxt = config.sizingMode === "usd" ? `Size $${config.positionSizeUsd}` : "Per-Coin Lots";
+  const modeTxt = config.strategyMode === "liquidity" ? "Liquidity Sweep" : config.strategyMode === "both" ? "ST + Liquidity" : `ST(${config.stPeriod},${config.stMult})`;
+  document.getElementById("reportMeta").textContent =
+    `${modeTxt} • ${config.tf} • ${filterName} • ${sizingTxt} • Max SL ≤ $${config.maxLossUsd.toFixed(2)}${rangeStr}`;
+
+  document.getElementById("repKpiGrid").innerHTML = `
+    <div class="rep-kpi">
+      <small>Closed Trades</small>
+      <strong>${s.total}</strong>
+      <span>${s.wins}W / ${s.losses}L</span>
+    </div>
+    <div class="rep-kpi">
+      <small>Win Rate</small>
+      <strong class="${s.winRate >= 50 ? "up" : "down"}">${s.winRate.toFixed(1)}%</strong>
+      <span>PF: ${s.total > 0 ? s.pf.toFixed(2) : "-"}</span>
+    </div>
+    <div class="rep-kpi">
+      <small>Net Closed PnL</small>
+      <strong class="${s.netPnl >= 0 ? "up" : "down"}">${fmtUsd(s.netPnl)}</strong>
+      <span>${s.totalR >= 0 ? "+" : ""}${s.totalR.toFixed(2)}R total</span>
+    </div>
+    <div class="rep-kpi">
+      <small>Open Floating PnL</small>
+      <strong class="${s.openPnlTotal >= 0 ? "up" : "down"}">${fmtUsd(s.openPnlTotal)}</strong>
+      <span>${s.openCount} active trade${s.openCount === 1 ? "" : "s"}</span>
+    </div>
+    <div class="rep-kpi">
+      <small>Avg Win</small>
+      <strong class="up">${fmtUsd(s.avgWin)}</strong>
+      <span>Best: ${fmtUsd(s.bestTrade)}</span>
+    </div>
+    <div class="rep-kpi">
+      <small>Avg Loss</small>
+      <strong class="down">${fmtUsd(s.avgLoss)}</strong>
+      <span>Worst: ${fmtUsd(s.worstTrade)}</span>
+    </div>
+    <div class="rep-kpi">
+      <small>Max Drawdown</small>
+      <strong class="down">-$${s.maxDD.toFixed(2)}</strong>
+      <span>Peak-to-trough</span>
+    </div>
+    <div class="rep-kpi">
+      <small>Combined Equity</small>
+      <strong class="${s.netPnl + s.openPnlTotal >= 0 ? "up" : "down"}">${fmtUsd(s.netPnl + s.openPnlTotal)}</strong>
+      <span>Closed + Open</span>
+    </div>
+  `;
+
+  // Per-Coin Breakdown
+  const breakdownWrap = document.getElementById("repCoinBreakdownWrap");
+  if (data.coinF === "ALL") {
+    breakdownWrap.style.display = "flex";
+    document.getElementById("repCoinTableBody").innerHTML = data.coinRows.map((c) => `
+      <tr>
+        <td><b>${c.symbol}</b></td>
+        <td>${c.wins}W / ${c.losses}L (${c.total})</td>
+        <td class="${c.winRate >= 50 ? "up" : "down"}">${c.total > 0 ? c.winRate.toFixed(1) + "%" : "-"}</td>
+        <td>${c.total > 0 ? c.pf.toFixed(2) : "-"}</td>
+        <td class="${c.closedPnl >= 0 ? "up" : "down"}">${fmtUsd(c.closedPnl)}</td>
+        <td class="${c.openPnl >= 0 ? "up" : "down"}">${c.openPnl !== 0 ? fmtUsd(c.openPnl) : "-"}</td>
+        <td class="${c.totalPnl >= 0 ? "up" : "down"}"><b>${fmtUsd(c.totalPnl)}</b></td>
+      </tr>
+    `).join("");
+  } else {
+    breakdownWrap.style.display = "none";
+  }
+
+  // Full Trade History Table (OPEN trades pinned at top + ALL closed trades)
+  const allRows = [...data.openRows, ...data.closedTrades];
+  document.getElementById("repTradeCount").textContent = `${data.closedTrades.length} closed${data.openRows.length ? ` • ${data.openRows.length} open` : ""}`;
+  const tbody = document.getElementById("repHistoryBody");
+  if (!allRows.length) {
+    tbody.innerHTML = `<tr><td colspan="12" class="rep-empty">No trades match the current filters.</td></tr>`;
+    return;
+  }
+
+  let closedNum = data.closedTrades.length;
+  tbody.innerHTML = allRows.map((t) => {
+    const idxLabel = t.isOpen ? `<span class="chip-tag tag-hot">LIVE</span>` : closedNum--;
+    const sideTag = t.dir === "BUY" ? `<span class="chip-tag tag-buy">BUY</span>` : `<span class="chip-tag tag-sell">SELL</span>`;
+    const pnlCls = t.pnl >= 0 ? "up" : "down";
+    const pct = t.pctMove ?? 0;
+    const rVal = t.rMult ?? (config.maxLossUsd > 0 ? t.pnl / config.maxLossUsd : 0);
+    return `
+      <tr class="${t.isOpen ? "row-open" : ""}">
+        <td>${idxLabel}</td>
+        <td><b>${t.symbol.replace("USDT", "")}</b></td>
+        <td>${sideTag}</td>
+        <td>${t.entryTime ? fmtDateTime(t.entryTime) : "-"}</td>
+        <td>${t.isOpen ? "<i>Live</i>" : (t.exitTime ? fmtDateTime(t.exitTime) : "-")}</td>
+        <td>${fmtMins(t.durationMin)}</td>
+        <td>$${fmtPx(t.entry)}</td>
+        <td>$${fmtPx(t.exit)}</td>
+        <td>${t.reason}</td>
+        <td class="${pct >= 0 ? "up" : "down"}">${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%</td>
+        <td class="${rVal >= 0 ? "up" : "down"}">${rVal >= 0 ? "+" : ""}${rVal.toFixed(2)}R</td>
+        <td class="${pnlCls}"><b>${fmtUsd(t.pnl)}</b></td>
+      </tr>
+    `;
+  }).join("");
+}
+
+function downloadFile(filename, content, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function exportReportCsv() {
+  const data = buildReportData();
+  const allRows = [...data.openRows, ...data.closedTrades];
+  const header = [
+    "Status", "Coin", "Side", "Entry Time", "Exit Time", "Duration (min)",
+    "Entry Price", "Exit/Live Price", "Qty", "Notional ($)", "Fee ($)",
+    "Reason", "Move (%)", "R Multiple", "Net PnL ($)",
+  ];
+  const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  const lines = [header.join(",")];
+  for (const t of allRows) {
+    const rVal = t.rMult ?? (config.maxLossUsd > 0 ? t.pnl / config.maxLossUsd : 0);
+    lines.push([
+      t.isOpen ? "OPEN" : "CLOSED",
+      t.symbol,
+      t.dir,
+      fmtIsoDateTime(t.entryTime),
+      t.isOpen ? "LIVE" : fmtIsoDateTime(t.exitTime),
+      t.durationMin ?? 0,
+      fmtPx(t.entry),
+      fmtPx(t.exit),
+      t.qty ? t.qty.toFixed(6) : "",
+      t.notionalUsd ? t.notionalUsd.toFixed(2) : "",
+      t.fee ? t.fee.toFixed(4) : "",
+      t.reason,
+      (t.pctMove ?? 0).toFixed(3),
+      rVal.toFixed(3),
+      t.pnl.toFixed(2),
+    ].map(esc).join(","));
+  }
+  const stamp = new Date().toISOString().slice(0, 10);
+  downloadFile(`supertrend-v2-history-${data.coinF}-${config.tf}-${stamp}.csv`, lines.join("\n"), "text/csv;charset=utf-8;");
+}
+
+function buildStandaloneHtmlReport() {
+  const data = buildReportData();
+  const s = data.summary;
+  const allRows = [...data.openRows, ...data.closedTrades];
+  const generatedAt = new Date().toLocaleString();
+  const filterName = config.useEma200 && config.useHtfSt ? "EMA200+HTF" : config.useHtfSt ? "HTF ST" : config.useEma200 ? "EMA200" : "Pure ST";
+
+  const modeTxt = config.strategyMode === "liquidity" ? "Liquidity Sweep" : config.strategyMode === "both" ? "ST + Liquidity" : `ST(${config.stPeriod},${config.stMult})`;
+
+  const coinTableHtml = data.coinF === "ALL" ? `
+    <h2>Per-Coin Performance Breakdown</h2>
+    <table>
+      <thead><tr><th>Coin</th><th>Trades</th><th>Win Rate</th><th>Profit Factor</th><th>Closed PnL</th><th>Open PnL</th><th>Total PnL</th></tr></thead>
+      <tbody>
+        ${data.coinRows.map((c) => `
+          <tr>
+            <td><b>${c.symbol}</b></td>
+            <td>${c.wins}W / ${c.losses}L (${c.total})</td>
+            <td class="${c.winRate >= 50 ? "up" : "down"}">${c.total > 0 ? c.winRate.toFixed(1) + "%" : "-"}</td>
+            <td>${c.total > 0 ? c.pf.toFixed(2) : "-"}</td>
+            <td class="${c.closedPnl >= 0 ? "up" : "down"}">${fmtUsd(c.closedPnl)}</td>
+            <td class="${c.openPnl >= 0 ? "up" : "down"}">${c.openPnl !== 0 ? fmtUsd(c.openPnl) : "-"}</td>
+            <td class="${c.totalPnl >= 0 ? "up" : "down"}"><b>${fmtUsd(c.totalPnl)}</b></td>
+          </tr>`).join("")}
+      </tbody>
+    </table>` : "";
+
+  let closedNum = data.closedTrades.length;
+  const tradeRowsHtml = allRows.map((t) => {
+    const rVal = t.rMult ?? (config.maxLossUsd > 0 ? t.pnl / config.maxLossUsd : 0);
+    return `
+      <tr class="${t.isOpen ? "open-row" : ""}">
+        <td>${t.isOpen ? "LIVE" : closedNum--}</td>
+        <td><b>${t.symbol}</b></td>
+        <td class="${t.dir === "BUY" ? "up" : "down"}"><b>${t.dir}</b></td>
+        <td>${fmtIsoDateTime(t.entryTime)}</td>
+        <td>${t.isOpen ? "LIVE" : fmtIsoDateTime(t.exitTime)}</td>
+        <td>${fmtMins(t.durationMin)}</td>
+        <td>$${fmtPx(t.entry)}</td>
+        <td>$${fmtPx(t.exit)}</td>
+        <td>${t.reason}</td>
+        <td class="${(t.pctMove ?? 0) >= 0 ? "up" : "down"}">${(t.pctMove ?? 0) >= 0 ? "+" : ""}${(t.pctMove ?? 0).toFixed(2)}%</td>
+        <td class="${rVal >= 0 ? "up" : "down"}">${rVal >= 0 ? "+" : ""}${rVal.toFixed(2)}R</td>
+        <td class="${t.pnl >= 0 ? "up" : "down"}"><b>${fmtUsd(t.pnl)}</b></td>
+      </tr>`;
+  }).join("");
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>SuperTrend Pro v2 — Trade Performance Report</title>
+<style>
+  body { font-family: Inter, system-ui, -apple-system, sans-serif; background: #0b101b; color: #e2e8f0; margin: 0; padding: 24px; }
+  .wrap { max-width: 1100px; margin: 0 auto; }
+  h1 { margin: 0 0 4px; font-size: 1.4rem; }
+  .meta { color: #94a3b8; font-size: 0.82rem; margin-bottom: 18px; }
+  h2 { font-size: 0.92rem; text-transform: uppercase; letter-spacing: 0.4px; color: #06b6d4; margin: 22px 0 8px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .kpi { background: #111827; border: 1px solid #1f2937; border-radius: 8px; padding: 10px 12px; }
+  .kpi small { display: block; color: #94a3b8; font-size: 0.72rem; text-transform: uppercase; }
+  .kpi strong { display: block; font-size: 1.15rem; margin-top: 2px; }
+  .kpi span { font-size: 0.75rem; color: #94a3b8; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.78rem; background: #111827; border: 1px solid #1f2937; }
+  th, td { padding: 7px 8px; border-bottom: 1px solid #1f2937; text-align: left; white-space: nowrap; }
+  th { background: #151f33; color: #94a3b8; }
+  .open-row td { background: rgba(6,182,212,0.1); }
+  .up { color: #22c55e; } .down { color: #ef4444; }
+  @media print {
+    body { background: #fff; color: #0f172a; padding: 10px; }
+    .kpi, table { background: #fff; border-color: #cbd5e1; }
+    th { background: #f1f5f9; color: #334155; }
+    th, td { border-color: #e2e8f0; }
+    .meta, .kpi small, .kpi span { color: #475569; }
+    h2 { color: #0369a1; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>SuperTrend Pro v2 — Trade Performance Report</h1>
+  <div class="meta">Generated: ${generatedAt} • Filter: ${data.coinF} / ${data.dirF} / ${data.resF} • TF: ${config.tf} • ${modeTxt} • ${filterName} • ${config.sizingMode === "usd" ? `Size $${config.positionSizeUsd}` : "Per-Coin Lots"} • Max SL ≤ $${config.maxLossUsd.toFixed(2)}</div>
+  <div class="kpis">
+    <div class="kpi"><small>Closed Trades</small><strong>${s.total}</strong><span>${s.wins}W / ${s.losses}L</span></div>
+    <div class="kpi"><small>Win Rate</small><strong class="${s.winRate >= 50 ? "up" : "down"}">${s.winRate.toFixed(1)}%</strong><span>PF: ${s.total > 0 ? s.pf.toFixed(2) : "-"}</span></div>
+    <div class="kpi"><small>Net Closed PnL</small><strong class="${s.netPnl >= 0 ? "up" : "down"}">${fmtUsd(s.netPnl)}</strong><span>${s.totalR >= 0 ? "+" : ""}${s.totalR.toFixed(2)}R</span></div>
+    <div class="kpi"><small>Open Floating PnL</small><strong class="${s.openPnlTotal >= 0 ? "up" : "down"}">${fmtUsd(s.openPnlTotal)}</strong><span>${s.openCount} active</span></div>
+    <div class="kpi"><small>Avg Win / Best</small><strong class="up">${fmtUsd(s.avgWin)}</strong><span>Best: ${fmtUsd(s.bestTrade)}</span></div>
+    <div class="kpi"><small>Avg Loss / Worst</small><strong class="down">${fmtUsd(s.avgLoss)}</strong><span>Worst: ${fmtUsd(s.worstTrade)}</span></div>
+    <div class="kpi"><small>Max Drawdown</small><strong class="down">-$${s.maxDD.toFixed(2)}</strong><span>Peak-to-trough</span></div>
+    <div class="kpi"><small>Combined Equity</small><strong class="${s.netPnl + s.openPnlTotal >= 0 ? "up" : "down"}">${fmtUsd(s.netPnl + s.openPnlTotal)}</strong><span>Closed + Open</span></div>
+  </div>
+  ${coinTableHtml}
+  <h2>Full Trade History (${allRows.length} rows)</h2>
+  <table>
+    <thead><tr><th>#</th><th>Coin</th><th>Side</th><th>Entry Time</th><th>Exit Time</th><th>Dur</th><th>Entry</th><th>Exit / Live</th><th>Reason</th><th>Move %</th><th>R</th><th>Net PnL</th></tr></thead>
+    <tbody>${tradeRowsHtml || `<tr><td colspan="12">No trades available.</td></tr>`}</tbody>
+  </table>
+</div>
+</body>
+</html>`;
+}
+
+function exportReportHtml() {
+  const html = buildStandaloneHtmlReport();
+  const stamp = new Date().toISOString().slice(0, 10);
+  downloadFile(`supertrend-v2-report-${repCoinFilter.value}-${config.tf}-${stamp}.html`, html, "text/html;charset=utf-8;");
+}
+
+function printReport() {
+  const html = buildStandaloneHtmlReport();
+  const win = window.open("", "_blank");
+  if (!win) {
+    exportReportHtml();
+    return;
+  }
+  win.document.open();
+  win.document.write(html);
+  win.document.close();
+  win.focus();
+  setTimeout(() => win.print(), 250);
+}
+
+document.getElementById("btnReport").addEventListener("click", () => {
+  renderReportModal();
+  reportModal.classList.add("open");
+});
+document.getElementById("btnCloseReport").addEventListener("click", () => reportModal.classList.remove("open"));
+reportModal.addEventListener("click", (e) => { if (e.target === reportModal) reportModal.classList.remove("open"); });
+repCoinFilter.addEventListener("change", renderReportModal);
+repDirFilter.addEventListener("change", renderReportModal);
+repResFilter.addEventListener("change", renderReportModal);
+document.getElementById("btnDownloadSavedLog").addEventListener("click", () => {
+  window.open("./api/trades/csv", "_blank");
+});
+document.getElementById("btnExportCsv").addEventListener("click", exportReportCsv);
+document.getElementById("btnExportHtml").addEventListener("click", exportReportHtml);
+document.getElementById("btnPrintReport").addEventListener("click", printReport);
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").catch(() => {});
 const btnInstall = document.getElementById("btnInstall");

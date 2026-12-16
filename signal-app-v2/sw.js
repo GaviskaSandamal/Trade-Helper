@@ -1,4 +1,4 @@
-const CACHE_NAME = "hl-supertrend-v2-4";
+const CACHE_NAME = "hl-supertrend-v2-12";
 const ASSETS = ["./", "./index.html", "./styles.css", "./manifest.json", "./icon.svg", "./js/app_v2.js", "./js/binance_multi.js", "./js/strategy_v2.js", "./js/alerts.js"];
 
 self.addEventListener("install", (e) => {
@@ -10,6 +10,7 @@ self.addEventListener("activate", (e) => {
   self.clients.claim();
 });
 self.addEventListener("fetch", (e) => {
-  if (new URL(e.request.url).origin !== self.location.origin) return;
+  const url = new URL(e.request.url);
+  if (url.origin !== self.location.origin || url.pathname.startsWith("/api/")) return;
   e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));
 });

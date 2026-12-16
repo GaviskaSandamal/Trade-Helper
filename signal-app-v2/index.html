@@ -32,6 +32,11 @@
         <option value="5m">5m (HTF 15m ST)</option>
         <option value="4h">4h (EMA 200)</option>
       </select>
+      <select id="strategyModeSelect" class="ctrl-select" aria-label="Strategy Mode">
+        <option value="supertrend" selected>Mode: SuperTrend</option>
+        <option value="liquidity">Mode: Liquidity Sweep</option>
+        <option value="both">Mode: ST + Liquidity</option>
+      </select>
       <select id="filterPresetSelect" class="ctrl-select" aria-label="Trend Filter">
         <option value="ema200" selected>Filter: EMA 200</option>
         <option value="htf">Filter: HTF SuperTrend</option>
@@ -50,6 +55,7 @@
       <button id="btnRefreshNow" class="btn">↻ Sync</button>
       <button id="btnSound" class="btn">🔊 Sound</button>
       <button id="btnNotify" class="btn">🔔 Alerts</button>
+      <button id="btnReport" class="btn">📊 Report</button>
       <button id="btnSettings" class="btn">⚙ Settings</button>
       <button id="btnInstall" class="btn btn-primary" style="display:none;">📲 Install</button>
     </div>
@@ -71,14 +77,17 @@
       <span class="stat-sub">ST Trail SL + BE+ 1R</span>
     </div>
     <div class="stat-box">
-      <span class="stat-lbl">Net PnL ($6 Max Loss)</span>
+      <span id="statPnlLabel" class="stat-lbl">Net PnL ($200 • SL ≤ $6)</span>
       <span id="statPnl" class="stat-val">$0.00</span>
-      <span class="stat-sub">SL-Only Exit • No TP</span>
+      <span id="statOpenPnl" class="stat-sub">Open: $0.00 (0 active)</span>
     </div>
     <div class="stat-box stat-pos">
-      <span class="stat-lbl">Selected Coin Position</span>
-      <span id="posBadge" class="badge badge-flat">FLAT</span>
-      <span class="stat-sub">Entry: <b id="posEntry">-</b> | SL: <b id="posSL">-</b> | Live PnL: <b id="posLivePnl">-</b></span>
+      <div class="stat-pos-head">
+        <span class="stat-lbl">Current Trade Profit</span>
+        <span id="posBadge" class="badge badge-flat">FLAT</span>
+      </div>
+      <span id="posLivePnl" class="stat-val">$0.00</span>
+      <span class="stat-sub">Entry: <b id="posEntry">-</b> | SL: <b id="posSL">-</b> | Locked: <b id="posLocked">-</b></span>
     </div>
   </section>
 
@@ -88,15 +97,57 @@
       <div class="panel-header">
         <span id="activeCoinTitle">BTCUSDT • SuperTrend (10, 3.0) • 1h</span>
         <div class="legend">
-          <span class="leg"><i style="background:#22c55e"></i>ST UP (BUY SL)</span>
-          <span class="leg"><i style="background:#ef4444"></i>ST DN (SELL SL)</span>
+          <span class="leg"><i style="background:#22c55e"></i>ST UP</span>
+          <span class="leg"><i style="background:#ef4444"></i>ST DN</span>
           <span class="leg"><i style="background:#f8fafc"></i>EMA 200</span>
+          <span class="leg"><i style="background:#f59e0b"></i>BSL</span>
+          <span class="leg"><i style="background:#06b6d4"></i>SSL</span>
         </div>
       </div>
       <div id="chart" class="chart-box"></div>
     </section>
 
     <aside class="side-panel">
+      <!-- Current Trade Live Profit Card -->
+      <div id="currentTradeCard" class="card card-trade">
+        <div class="card-head">
+          <span class="card-title">Current Trade Profit</span>
+          <span id="ctStatusBadge" class="badge badge-flat">FLAT</span>
+        </div>
+
+        <div id="ctActiveBody" style="display:none;">
+          <div class="trade-pnl-hero">
+            <div id="ctPnlUsd" class="trade-pnl-val">$0.00</div>
+            <div class="trade-pnl-pills">
+              <span id="ctPnlR" class="pill pill-no">0.00R</span>
+              <span id="ctPnlPct" class="pill pill-no">0.00%</span>
+            </div>
+          </div>
+          <div class="kv-row">
+            <div><small>Entry Price</small><strong id="ctEntry">-</strong></div>
+            <div><small>Current Price</small><strong id="ctCurrent">-</strong></div>
+          </div>
+          <div class="kv-row">
+            <div><small>Trailing SL</small><strong id="ctSL">-</strong></div>
+            <div><small>Locked at SL</small><strong id="ctLocked">-</strong></div>
+          </div>
+          <div class="kv-row" style="margin-bottom:0;">
+            <div><small>Position Size</small><strong id="ctSize">-</strong></div>
+            <div><small>Opened</small><strong id="ctOpened">-</strong></div>
+          </div>
+        </div>
+
+        <div id="ctEmptyBody" class="ct-empty">No open trade on <b id="ctEmptySym">BTCUSDT</b>. Waiting for SuperTrend flip...</div>
+
+        <div id="openTradesWrap" class="open-trades-wrap" style="display:none;">
+          <div class="open-trades-head">
+            <span>All Open Trades (6 Coins)</span>
+            <strong id="openTradesTotal">$0.00</strong>
+          </div>
+          <div id="openTradesList" class="open-trades-list"></div>
+        </div>
+      </div>
+
       <!-- Selected Coin SuperTrend Status Card -->
       <div class="card card-buy">
         <div class="card-head">
@@ -110,6 +161,10 @@
         <div class="kv-row">
           <div><small>EMA 200 Filter</small><strong id="coinEma200">-</strong></div>
           <div><small>HTF SuperTrend</small><strong id="coinHtfSt">-</strong></div>
+        </div>
+        <div class="kv-row">
+          <div><small>BSL (High Liquidity)</small><strong id="coinBsl">-</strong></div>
+          <div><small>SSL (Low Liquidity)</small><strong id="coinSsl">-</strong></div>
         </div>
         <div style="font-size:0.74rem; color:#94a3b8; margin-top:4px;" id="coinStats">-</div>
       </div>
@@ -146,18 +201,178 @@
           </div>
         </div>
         <div class="cfg-section">
-          <h4>Risk ($6 Max Loss) & Auto BE+ (No TP)</h4>
+          <h4>Position Sizing &amp; Max SL Loss Filter (No TP)</h4>
           <div class="cfg-grid">
-            <label>Max Loss / Trade ($) <input type="number" id="cfg_maxLossUsd" step="0.5" min="0.5" /></label>
+            <label>Sizing Mode
+              <select id="cfg_sizingMode" class="cfg-select">
+                <option value="lots">Per-Coin Lots</option>
+                <option value="usd">Fixed USD ($)</option>
+              </select>
+            </label>
+            <label>Max SL Loss Filter ($) <input type="number" id="cfg_maxLossUsd" step="0.5" min="0.5" /></label>
+            <label id="cfg_usdRow">Fixed Size ($) <input type="number" id="cfg_positionSizeUsd" step="10" min="10" /></label>
             <label><input type="checkbox" id="cfg_useBe" /> Auto Move SL to BE+</label>
             <label>BE+ Trigger (R) <input type="number" id="cfg_beTriggerR" step="0.1" min="0.5" /></label>
             <label>BE+ Lock Offset (R) <input type="number" id="cfg_beLockR" step="0.05" min="0" /></label>
+          </div>
+        </div>
+        <div class="cfg-section">
+          <h4>Liquidity Trading (ICT BSL/SSL Sweep)</h4>
+          <div class="cfg-grid">
+            <label>Swing Pivot Bars <input type="number" id="cfg_liqPivotLen" min="2" max="20" /></label>
+            <label>Min Rejection Wick (%) <input type="number" id="cfg_liqMinWickPct" step="5" min="10" max="80" /></label>
+            <label>SL Wick Buffer (%) <input type="number" id="cfg_liqSlBufferPct" step="0.05" min="0" max="2" /></label>
+            <label>Liquidity TP (R, 0=Trail) <input type="number" id="cfg_liqTpR" step="0.5" min="0" max="10" /></label>
+          </div>
+        </div>
+        <div id="cfg_lotsSection" class="cfg-section">
+          <h4>Per-Coin Position Lots (0 = Disable Coin)</h4>
+          <div class="cfg-grid">
+            <label>BTCUSDT Lot <input type="number" id="cfg_lot_BTCUSDT" step="any" min="0" /></label>
+            <label>ETHUSDT Lot <input type="number" id="cfg_lot_ETHUSDT" step="any" min="0" /></label>
+            <label>SOLUSDT Lot <input type="number" id="cfg_lot_SOLUSDT" step="any" min="0" /></label>
+            <label>BNBUSDT Lot <input type="number" id="cfg_lot_BNBUSDT" step="any" min="0" /></label>
+            <label>XRPUSDT Lot <input type="number" id="cfg_lot_XRPUSDT" step="any" min="0" /></label>
+            <label>DOGEUSDT Lot <input type="number" id="cfg_lot_DOGEUSDT" step="any" min="0" /></label>
+          </div>
+        </div>
+        <div class="cfg-section">
+          <h4>ntfy.sh Phone Push Alerts (Recommended • Free Android/iOS)</h4>
+          <div class="cfg-grid" style="margin-bottom:8px;">
+            <label><input type="checkbox" id="cfg_ntfyEnabled" /> Enable ntfy Phone Alerts</label>
+            <label><input type="checkbox" id="cfg_ntfyEntry" /> New Entry (BUY / SELL)</label>
+            <label><input type="checkbox" id="cfg_ntfyBe" /> Move SL → BE+</label>
+            <label><input type="checkbox" id="cfg_ntfyTrail" /> Trail SL Update</label>
+            <label><input type="checkbox" id="cfg_ntfyClose" /> Trade Closed</label>
+          </div>
+          <div class="cfg-stack">
+            <label class="cfg-text-row"><span>Secret Topic</span><input type="text" id="cfg_ntfyTopic" class="cfg-text-input" placeholder="e.g. xm-signals-mysecret99" autocomplete="off" /></label>
+          </div>
+          <div class="tg-test-row">
+            <button type="button" id="btnTestNtfy" class="btn btn-primary">📲 Send Test Push</button>
+            <span id="ntfyTestStatus" class="tg-test-status"></span>
+          </div>
+        </div>
+        <div class="cfg-section">
+          <h4>Telegram Phone Alerts (Requires VPN if ISP blocks Telegram)</h4>
+          <div class="cfg-grid" style="margin-bottom:8px;">
+            <label><input type="checkbox" id="cfg_tgEnabled" /> Enable Telegram Alerts</label>
+            <label><input type="checkbox" id="cfg_tgEntry" /> New Entry (BUY / SELL)</label>
+            <label><input type="checkbox" id="cfg_tgBe" /> Move SL → BE+</label>
+            <label><input type="checkbox" id="cfg_tgTrail" /> Trail SL Update</label>
+            <label><input type="checkbox" id="cfg_tgClose" /> Trade Closed</label>
+          </div>
+          <div class="cfg-stack">
+            <label class="cfg-text-row"><span>Bot Token</span><input type="text" id="cfg_tgToken" class="cfg-text-input" placeholder="123456789:AAH..." autocomplete="off" /></label>
+            <label class="cfg-text-row"><span>Chat ID</span><input type="text" id="cfg_tgChatId" class="cfg-text-input" placeholder="e.g. 987654321" autocomplete="off" /></label>
+          </div>
+          <div class="tg-test-row">
+            <button type="button" id="btnTestTelegram" class="btn">📨 Send Test Message</button>
+            <span id="tgTestStatus" class="tg-test-status"></span>
           </div>
         </div>
       </div>
       <div class="modal-foot">
         <button id="btnResetSettings" class="btn">Reset Defaults</button>
         <button id="btnSaveSettings" class="btn btn-primary">Save & Apply</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Full Trade History & Performance Report Modal -->
+  <div id="reportModal" class="modal-backdrop">
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <div>
+          <h3>Full Trade History &amp; Performance Report</h3>
+          <div id="reportMeta" class="report-meta">SuperTrend Pro v2 • 6 Coins</div>
+        </div>
+        <button id="btnCloseReport" class="btn-icon">✕</button>
+      </div>
+
+      <div class="report-toolbar">
+        <div class="report-filters">
+          <select id="repCoinFilter" class="ctrl-select" aria-label="Filter Coin">
+            <option value="ALL">All 6 Coins</option>
+            <option value="BTCUSDT">BTCUSDT</option>
+            <option value="ETHUSDT">ETHUSDT</option>
+            <option value="SOLUSDT">SOLUSDT</option>
+            <option value="BNBUSDT">BNBUSDT</option>
+            <option value="XRPUSDT">XRPUSDT</option>
+            <option value="DOGEUSDT">DOGEUSDT</option>
+          </select>
+          <select id="repDirFilter" class="ctrl-select" aria-label="Filter Direction">
+            <option value="ALL">All Sides</option>
+            <option value="BUY">BUY Only</option>
+            <option value="SELL">SELL Only</option>
+          </select>
+          <select id="repResFilter" class="ctrl-select" aria-label="Filter Result">
+            <option value="ALL">All Results</option>
+            <option value="WIN">Wins Only</option>
+            <option value="LOSS">Losses Only</option>
+          </select>
+        </div>
+        <div class="report-exports">
+          <button id="btnDownloadSavedLog" class="btn" title="Download persistent logs/trades_history.csv">💾 Saved Log</button>
+          <button id="btnExportCsv" class="btn">⬇ CSV</button>
+          <button id="btnExportHtml" class="btn btn-primary">📄 HTML Report</button>
+          <button id="btnPrintReport" class="btn">🖨 Print / PDF</button>
+        </div>
+      </div>
+
+      <div class="modal-body report-body">
+        <!-- Summary KPIs -->
+        <div id="repKpiGrid" class="rep-kpi-grid"></div>
+
+        <!-- Per-Coin Breakdown -->
+        <div id="repCoinBreakdownWrap" class="rep-section">
+          <h4 class="rep-sec-title">Per-Coin Performance Breakdown</h4>
+          <div class="rep-table-wrap">
+            <table class="rep-table">
+              <thead>
+                <tr>
+                  <th>Coin</th>
+                  <th>Trades</th>
+                  <th>Win Rate</th>
+                  <th>PF</th>
+                  <th>Closed PnL</th>
+                  <th>Open PnL</th>
+                  <th>Total PnL</th>
+                </tr>
+              </thead>
+              <tbody id="repCoinTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Full Trade History Table -->
+        <div class="rep-section">
+          <div class="rep-sec-head">
+            <h4 class="rep-sec-title">Full Trade History</h4>
+            <span id="repTradeCount" class="rep-count">0 trades</span>
+          </div>
+          <div class="rep-table-wrap rep-history-wrap">
+            <table class="rep-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Coin</th>
+                  <th>Side</th>
+                  <th>Entry Time</th>
+                  <th>Exit Time</th>
+                  <th>Dur</th>
+                  <th>Entry</th>
+                  <th>Exit / Live</th>
+                  <th>Reason</th>
+                  <th>Move %</th>
+                  <th>R</th>
+                  <th>Net PnL</th>
+                </tr>
+              </thead>
+              <tbody id="repHistoryBody"></tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </div>
   </div>

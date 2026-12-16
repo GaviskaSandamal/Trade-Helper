@@ -6,10 +6,20 @@
 
 export const SCANNER_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
 
+export const DEFAULT_COIN_LOTS = {
+  BTCUSDT: 0.01,
+  ETHUSDT: 0.1,
+  SOLUSDT: 1,
+  BNBUSDT: 0.3,
+  XRPUSDT: 100,
+  DOGEUSDT: 1000,
+};
+
 export const DEFAULT_CONFIG_V2 = {
   symbol: "BTCUSDT",
   tf: "1h",
   htfTf: "4h",
+  strategyMode: "supertrend", // "supertrend" | "liquidity" | "both"
   stPeriod: 10,
   stMult: 3.0,
   useEma200: true,
@@ -18,6 +28,14 @@ export const DEFAULT_CONFIG_V2 = {
   useBe: true,
   beTriggerR: 1.0,
   beLockR: 0.15,
+  liqPivotLen: 5,
+  liqMinWickRatio: 0.35,
+  liqSlBufferPct: 0.1,
+  liqTpR: 2.0,
+  liqMaxLevels: 4,
+  sizingMode: "lots", // "lots" (per-coin lots) | "usd" (fixed USD notional)
+  coinLots: { ...DEFAULT_COIN_LOTS },
+  positionSizeUsd: 200,
   maxLossUsd: 6.0,
   feePct: 0.08,
 };
@@ -84,7 +102,18 @@ export function calcSuperTrend(candles, period = 10, mult = 3.0) {
 }
 
 export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
-  const cfg = { ...DEFAULT_CONFIG_V2, ...cfgInput };
+  const cfg = {
+    ...DEFAULT_CONFIG_V2,
+    ...cfgInput,
+    coinLots: { ...DEFAULT_COIN_LOTS, ...(cfgInput.coinLots || {}) },
+  };
+  const getOrderQty = (entryPrice) => {
+    if (cfg.sizingMode === "usd") {
+      return entryPrice > 0 ? (Number(cfg.positionSizeUsd) || 0) / entryPrice : 0;
+    }
+    const lot = Number(cfg.coinLots[cfg.symbol]);
+    return Number.isFinite(lot) && lot > 0 ? lot : 0;
+  };
   const n = candles.length;
   if (n < 210) {
     return {
@@ -95,7 +124,7 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
       markers: [],
       series: { stUp: [], stDn: [], ema200: [] },
       state: {},
-      stats: { totalTrades: 0, wins: 0, losses: 0, winRate: 0, profitFactor: 0, netPnl: 0 },
+      stats: { totalTrades: 0, wins: 0, losses: 0, winRate: 0, profitFactor: 0, netPnl: 0, skippedSignals: 0 },
     };
   }
 
@@ -115,46 +144,165 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
   };
 
   let posDir = 0; // 1 BUY, -1 SELL, 0 FLAT
+  let activeSource = null; // "ST" | "LIQ"
   let activeEntry = null;
   let activeSL = null;
+  let activeTP = null;
   let activeSlDist = null;
   let activeQty = 0;
+  let activeRiskUsd = 0;
   let activeEntryTime = null;
   let beHit = false;
   let slTrailed = false;
+  let skippedSignals = 0;
+
+  // Liquidity pools (non-repainting confirmed swing highs = BSL, swing lows = SSL)
+  const pivLen = Math.max(2, parseInt(cfg.liqPivotLen, 10) || 5);
+  const maxLvls = Math.max(1, parseInt(cfg.liqMaxLevels, 10) || 4);
+  const minWickRatio = Math.max(0.05, Math.min(0.9, Number(cfg.liqMinWickRatio) || 0.35));
+  const slBufFrac = Math.max(0, Number(cfg.liqSlBufferPct) || 0.1) / 100;
+  const liqTpR = Math.max(0, Number(cfg.liqTpR) || 0);
+  const mode = cfg.strategyMode || "supertrend";
+  const allowST = mode === "supertrend" || mode === "both";
+  const allowLiq = mode === "liquidity" || mode === "both";
+
+  const bslLevels = []; // { price, time }
+  const sslLevels = []; // { price, time }
+  let lastSweepInfo = null; // { type: "SSL_SWEEP"|"BSL_SWEEP", level, time }
 
   const events = [];
   const trades = [];
   const markers = [];
 
-  for (let i = cfg.emaLen + 1; i < n; i++) {
+  const closePosition = (exitPrice, exitTime, reason) => {
+    const dirName = posDir === 1 ? "BUY" : "SELL";
+    const srcTag = activeSource === "LIQ" ? "LIQ " : "";
+    const gross = posDir === 1 ? (exitPrice - activeEntry) * activeQty : (activeEntry - exitPrice) * activeQty;
+    const fee = (activeEntry + exitPrice) * activeQty * (cfg.feePct / 200);
+    const netPnl = gross - fee;
+    const pctMove = ((posDir === 1 ? exitPrice - activeEntry : activeEntry - exitPrice) / activeEntry) * 100;
+    const rMult = activeRiskUsd > 0 ? netPnl / activeRiskUsd : 0;
+    const durationMin = activeEntryTime ? Math.max(0, Math.round((exitTime - activeEntryTime) / 60)) : 0;
+
+    trades.push({
+      symbol: cfg.symbol,
+      source: activeSource || "ST",
+      dir: dirName,
+      entryTime: activeEntryTime,
+      exitTime,
+      durationMin,
+      entry: activeEntry,
+      exit: exitPrice,
+      qty: activeQty,
+      notionalUsd: activeEntry * activeQty,
+      riskUsd: activeRiskUsd,
+      fee,
+      pctMove,
+      rMult,
+      beHit,
+      reason,
+      pnl: netPnl,
+      win: netPnl > 0,
+    });
+    events.push({
+      id: `exit-${cfg.symbol}-${exitTime}-${posDir}-${reason.replace(/\s+/g, "")}`,
+      symbol: cfg.symbol,
+      type: "CLOSE",
+      dir: dirName,
+      time: exitTime,
+      price: exitPrice,
+      pnl: netPnl,
+      msg: `[${cfg.symbol}] ${srcTag}${dirName} CLOSED (${reason}) @ ${fPx(exitPrice)} | PnL: ${netPnl >= 0 ? "+" : ""}$${netPnl.toFixed(2)}`,
+    });
+
+    posDir = 0; activeSource = null; activeEntry = null; activeSL = null; activeTP = null;
+    activeSlDist = null; activeQty = 0; activeRiskUsd = 0; activeEntryTime = null; beHit = false; slTrailed = false;
+  };
+
+  // Seed initial swing liquidity pools prior to trading start index
+  const startIdx = cfg.emaLen + 1;
+  const checkPivotAt = (pIdx) => {
+    if (pIdx < pivLen || pIdx + pivLen >= n) return;
+    const pC = candles[pIdx];
+    let isHigh = true;
+    let isLow = true;
+    let strictHigh = false;
+    let strictLow = false;
+    for (let k = pIdx - pivLen; k <= pIdx + pivLen; k++) {
+      if (k === pIdx) continue;
+      if (candles[k].high > pC.high) isHigh = false;
+      else if (candles[k].high < pC.high) strictHigh = true;
+      if (candles[k].low < pC.low) isLow = false;
+      else if (candles[k].low > pC.low) strictLow = true;
+      if (!isHigh && !isLow) break;
+    }
+    if (isHigh && strictHigh) {
+      bslLevels.push({ price: pC.high, time: pC.time });
+      if (bslLevels.length > maxLvls * 2) bslLevels.shift();
+    }
+    if (isLow && strictLow) {
+      sslLevels.push({ price: pC.low, time: pC.time });
+      if (sslLevels.length > maxLvls * 2) sslLevels.shift();
+    }
+  };
+  for (let pre = Math.max(pivLen, startIdx - 60); pre < startIdx; pre++) {
+    checkPivotAt(pre - pivLen);
+    // Clear levels already broken before startIdx
+    const pc = candles[pre];
+    for (let b = bslLevels.length - 1; b >= 0; b--) { if (pc.high > bslLevels[b].price) bslLevels.splice(b, 1); }
+    for (let s = sslLevels.length - 1; s >= 0; s--) { if (pc.low < sslLevels[s].price) sslLevels.splice(s, 1); }
+  }
+
+  for (let i = startIdx; i < n; i++) {
     const c = candles[i];
     if (!c.isClosed) continue;
 
-    // 1. Manage Open Position: SL Hit, Auto BE+ 1R, SuperTrend Trailing SL
+    // Update confirmed non-repainting swing liquidity pools (pivot confirmed at i - pivLen)
+    checkPivotAt(i - pivLen);
+    while (bslLevels.length > maxLvls) bslLevels.shift();
+    while (sslLevels.length > maxLvls) sslLevels.shift();
+
+    // Detect Liquidity Sweeps on closed bar i
+    const barRange = c.high - c.low;
+    const lowerWick = Math.min(c.open, c.close) - c.low;
+    const upperWick = c.high - Math.max(c.open, c.close);
+    let liqBuySweep = false;
+    let liqSellSweep = false;
+    let sweptBuyLvl = null;
+    let sweptSellLvl = null;
+
+    for (let s = sslLevels.length - 1; s >= 0; s--) {
+      if (c.low < sslLevels[s].price) {
+        const lvl = sslLevels[s];
+        sslLevels.splice(s, 1);
+        if (c.close > lvl.price && barRange > 0 && lowerWick / barRange >= minWickRatio) {
+          liqBuySweep = true;
+          sweptBuyLvl = lvl.price;
+          lastSweepInfo = { type: "SSL_SWEEP", level: lvl.price, time: c.time };
+        }
+      }
+    }
+    for (let b = bslLevels.length - 1; b >= 0; b--) {
+      if (c.high > bslLevels[b].price) {
+        const lvl = bslLevels[b];
+        bslLevels.splice(b, 1);
+        if (c.close < lvl.price && barRange > 0 && upperWick / barRange >= minWickRatio) {
+          liqSellSweep = true;
+          sweptSellLvl = lvl.price;
+          lastSweepInfo = { type: "BSL_SWEEP", level: lvl.price, time: c.time };
+        }
+      }
+    }
+
+    // 1. Manage Open Position: SL Hit, TP Hit (for LIQ), Auto BE+ 1R, SuperTrend Trailing SL
     if (posDir !== 0 && activeSL !== null) {
       const slHit = posDir === 1 ? c.low <= activeSL : c.high >= activeSL;
+      const tpHit = activeTP !== null && (posDir === 1 ? c.high >= activeTP : c.low <= activeTP);
       if (slHit) {
-        const exitPrice = activeSL;
-        const dirName = posDir === 1 ? "BUY" : "SELL";
         const reason = beHit ? "BE+ / TRAIL SL" : slTrailed ? "ST TRAIL SL" : "SL HIT";
-        const gross = posDir === 1 ? (exitPrice - activeEntry) * activeQty : (activeEntry - exitPrice) * activeQty;
-        const fee = (activeEntry + exitPrice) * activeQty * (cfg.feePct / 200);
-        const netPnl = gross - fee;
-
-        trades.push({ symbol: cfg.symbol, dir: dirName, entryTime: activeEntryTime, exitTime: c.time, entry: activeEntry, exit: exitPrice, reason, pnl: netPnl, win: netPnl > 0 });
-        events.push({
-          id: `exit-${cfg.symbol}-${c.time}-${posDir}`,
-          symbol: cfg.symbol,
-          type: "CLOSE",
-          dir: dirName,
-          time: c.time,
-          price: exitPrice,
-          pnl: netPnl,
-          msg: `[${cfg.symbol}] ${dirName} CLOSED (${reason}) @ ${fPx(exitPrice)} | PnL: ${netPnl >= 0 ? "+" : ""}$${netPnl.toFixed(2)}`,
-        });
-
-        posDir = 0; activeEntry = null; activeSL = null; activeSlDist = null; activeQty = 0; beHit = false; slTrailed = false;
+        closePosition(activeSL, c.time, reason);
+      } else if (tpHit) {
+        closePosition(activeTP, c.time, `LIQ TP (${liqTpR}R)`);
       } else {
         // Auto BE+ at 1.0R
         if (cfg.useBe && !beHit && activeSlDist > 0) {
@@ -182,36 +330,38 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
           }
         }
 
-        // Trail SL along SuperTrend line
-        if (posDir === 1 && st.up[i] !== null && st.up[i] > activeSL && st.up[i] < c.close) {
-          const prevSl = activeSL;
-          activeSL = st.up[i];
-          slTrailed = true;
-          if (Math.abs(activeSL - prevSl) / activeEntry > 0.002) {
-            events.push({
-              id: `trail-${cfg.symbol}-${c.time}`,
-              symbol: cfg.symbol,
-              type: "SL_ADJ",
-              dir: "BUY",
-              time: c.time,
-              price: activeSL,
-              msg: `[${cfg.symbol}] BUY TRAIL SL -> ${fPx(activeSL)}`,
-            });
-          }
-        } else if (posDir === -1 && st.dn[i] !== null && st.dn[i] < activeSL && st.dn[i] > c.close) {
-          const prevSl = activeSL;
-          activeSL = st.dn[i];
-          slTrailed = true;
-          if (Math.abs(activeSL - prevSl) / activeEntry > 0.002) {
-            events.push({
-              id: `trail-${cfg.symbol}-${c.time}`,
-              symbol: cfg.symbol,
-              type: "SL_ADJ",
-              dir: "SELL",
-              time: c.time,
-              price: activeSL,
-              msg: `[${cfg.symbol}] SELL TRAIL SL -> ${fPx(activeSL)}`,
-            });
+        // Trail SL along SuperTrend line (for ST trades, or LIQ trades when liqTpR === 0)
+        if (activeSource === "ST" || liqTpR === 0) {
+          if (posDir === 1 && st.up[i] !== null && st.up[i] > activeSL && st.up[i] < c.close) {
+            const prevSl = activeSL;
+            activeSL = st.up[i];
+            slTrailed = true;
+            if (Math.abs(activeSL - prevSl) / activeEntry > 0.002) {
+              events.push({
+                id: `trail-${cfg.symbol}-${c.time}`,
+                symbol: cfg.symbol,
+                type: "SL_ADJ",
+                dir: "BUY",
+                time: c.time,
+                price: activeSL,
+                msg: `[${cfg.symbol}] BUY TRAIL SL -> ${fPx(activeSL)}`,
+              });
+            }
+          } else if (posDir === -1 && st.dn[i] !== null && st.dn[i] < activeSL && st.dn[i] > c.close) {
+            const prevSl = activeSL;
+            activeSL = st.dn[i];
+            slTrailed = true;
+            if (Math.abs(activeSL - prevSl) / activeEntry > 0.002) {
+              events.push({
+                id: `trail-${cfg.symbol}-${c.time}`,
+                symbol: cfg.symbol,
+                type: "SL_ADJ",
+                dir: "SELL",
+                time: c.time,
+                price: activeSL,
+                msg: `[${cfg.symbol}] SELL TRAIL SL -> ${fPx(activeSL)}`,
+              });
+            }
           }
         }
       }
@@ -220,74 +370,95 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
     const buyFlip = st.trend[i] === 1 && st.trend[i - 1] === -1;
     const sellFlip = st.trend[i] === -1 && st.trend[i - 1] === 1;
 
-    // Close on opposite SuperTrend flip
-    if ((posDir === 1 && sellFlip) || (posDir === -1 && buyFlip)) {
-      const exitPrice = c.close;
-      const dirName = posDir === 1 ? "BUY" : "SELL";
-      const gross = posDir === 1 ? (exitPrice - activeEntry) * activeQty : (activeEntry - exitPrice) * activeQty;
-      const fee = (activeEntry + exitPrice) * activeQty * (cfg.feePct / 200);
-      const netPnl = gross - fee;
-      trades.push({ symbol: cfg.symbol, dir: dirName, entryTime: activeEntryTime, exitTime: c.time, entry: activeEntry, exit: exitPrice, reason: "ST FLIP EXIT", pnl: netPnl, win: netPnl > 0 });
-      events.push({
-        id: `flip-${cfg.symbol}-${c.time}`,
-        symbol: cfg.symbol,
-        type: "CLOSE",
-        dir: dirName,
-        time: c.time,
-        price: exitPrice,
-        pnl: netPnl,
-        msg: `[${cfg.symbol}] ${dirName} CLOSED (ST FLIP) @ ${fPx(exitPrice)} | PnL: ${netPnl >= 0 ? "+" : ""}$${netPnl.toFixed(2)}`,
-      });
-      posDir = 0; activeEntry = null; activeSL = null; activeSlDist = null; activeQty = 0; beHit = false; slTrailed = false;
+    // Close on opposite SuperTrend flip (for ST trades) or opposite Liquidity Sweep (for LIQ trades)
+    if (posDir !== 0) {
+      if (activeSource === "ST" && ((posDir === 1 && sellFlip) || (posDir === -1 && buyFlip))) {
+        closePosition(c.close, c.time, "ST FLIP EXIT");
+      } else if (activeSource === "LIQ" && ((posDir === 1 && liqSellSweep) || (posDir === -1 && liqBuySweep))) {
+        closePosition(c.close, c.time, "OPP LIQ SWEEP");
+      }
     }
 
-    // 2. New Confirmed Entry (SuperTrend Flip + EMA 200 + Optional HTF SuperTrend)
+    // 2. New Confirmed Entry (SuperTrend Flip and/or ICT Liquidity Sweep + Max SL Loss Filter)
     const htfT = cfg.useHtfSt ? getHtfTrendAt(c.time) : 0;
-    if (posDir === 0 && buyFlip) {
-      const emaOk = !cfg.useEma200 || (ema200[i] !== null && c.close > ema200[i]);
-      const htfOk = !cfg.useHtfSt || htfT === 1;
-      if (emaOk && htfOk && st.up[i] !== null && st.up[i] < c.close) {
-        activeEntry = c.close;
-        activeSL = st.up[i];
-        activeSlDist = activeEntry - activeSL;
-        activeQty = cfg.maxLossUsd / (activeSlDist + activeEntry * (cfg.feePct / 100));
-        activeEntryTime = c.time;
-        posDir = 1; beHit = false; slTrailed = false;
 
-        markers.push({ time: c.time, position: "belowBar", color: "#22c55e", shape: "arrowUp", text: "BUY" });
-        events.push({
-          id: `buy-${cfg.symbol}-${c.time}`,
-          symbol: cfg.symbol,
-          type: "BUY",
-          dir: "BUY",
-          time: c.time,
-          price: activeEntry,
-          sl: activeSL,
-          msg: `[${cfg.symbol}] SUPERTREND BUY @ ${fPx(activeEntry)} | SL: ${fPx(activeSL)} | Max Loss: $${cfg.maxLossUsd.toFixed(2)}`,
-        });
+    const tryEnter = (dir, source, candEntry, candSL, extraTag) => {
+      const candSlDist = dir === 1 ? candEntry - candSL : candSL - candEntry;
+      if (candSlDist <= 0) return false;
+      const candQty = getOrderQty(candEntry);
+      if (candQty <= 0) {
+        skippedSignals++;
+        return false;
       }
-    } else if (posDir === 0 && sellFlip) {
-      const emaOk = !cfg.useEma200 || (ema200[i] !== null && c.close < ema200[i]);
-      const htfOk = !cfg.useHtfSt || htfT === -1;
-      if (emaOk && htfOk && st.dn[i] !== null && st.dn[i] > c.close) {
-        activeEntry = c.close;
-        activeSL = st.dn[i];
-        activeSlDist = activeSL - activeEntry;
-        activeQty = cfg.maxLossUsd / (activeSlDist + activeEntry * (cfg.feePct / 100));
-        activeEntryTime = c.time;
-        posDir = -1; beHit = false; slTrailed = false;
+      const candSlLoss = candSlDist * candQty + (candEntry + candSL) * candQty * (cfg.feePct / 200);
+      if (candSlLoss > cfg.maxLossUsd) {
+        skippedSignals++;
+        return false;
+      }
+      activeSource = source;
+      activeEntry = candEntry;
+      activeSL = candSL;
+      activeTP = source === "LIQ" && liqTpR > 0 ? (dir === 1 ? candEntry + candSlDist * liqTpR : candEntry - candSlDist * liqTpR) : null;
+      activeSlDist = candSlDist;
+      activeQty = candQty;
+      activeRiskUsd = candSlLoss;
+      activeEntryTime = c.time;
+      posDir = dir; beHit = false; slTrailed = false;
 
-        markers.push({ time: c.time, position: "aboveBar", color: "#ef4444", shape: "arrowDown", text: "SELL" });
-        events.push({
-          id: `sell-${cfg.symbol}-${c.time}`,
-          symbol: cfg.symbol,
-          type: "SELL",
-          dir: "SELL",
-          time: c.time,
-          price: activeEntry,
-          sl: activeSL,
-          msg: `[${cfg.symbol}] SUPERTREND SELL @ ${fPx(activeEntry)} | SL: ${fPx(activeSL)} | Max Loss: $${cfg.maxLossUsd.toFixed(2)}`,
-        });
+      const isLiq = source === "LIQ";
+      const dirName = dir === 1 ? "BUY" : "SELL";
+      markers.push({
+        time: c.time,
+        position: dir === 1 ? "belowBar" : "aboveBar",
+        color: isLiq ? (dir === 1 ? "#06b6d4" : "#f97316") : (dir === 1 ? "#22c55e" : "#ef4444"),
+        shape: dir === 1 ? "arrowUp" : "arrowDown",
+        text: isLiq ? `LIQ ${dirName}` : dirName,
+      });
+      const tpPart = activeTP !== null ? ` | TP: ${fPx(activeTP)} (${liqTpR}R)` : "";
+      events.push({
+        id: `${source.toLowerCase()}-${dirName.toLowerCase()}-${cfg.symbol}-${c.time}`,
+        symbol: cfg.symbol,
+        type: dirName,
+        dir: dirName,
+        time: c.time,
+        price: activeEntry,
+        sl: activeSL,
+        msg: `[${cfg.symbol}] ${extraTag} @ ${fPx(activeEntry)} | SL: ${fPx(activeSL)}${tpPart} | Lot: ${activeQty} ($${(activeEntry * activeQty).toFixed(0)}) | Risk: $${activeRiskUsd.toFixed(2)}`,
+      });
+      return true;
+    };
+
+    if (posDir === 0 && allowLiq) {
+      if (liqBuySweep) {
+        const emaOk = !cfg.useEma200 || (ema200[i] !== null && c.close > ema200[i]);
+        const htfOk = !cfg.useHtfSt || htfT === 1;
+        if (emaOk && htfOk) {
+          const sweepSL = c.low * (1 - slBufFrac);
+          tryEnter(1, "LIQ", c.close, sweepSL, `LIQ SSL SWEEP (${fPx(sweptBuyLvl)}) BUY`);
+        }
+      } else if (liqSellSweep) {
+        const emaOk = !cfg.useEma200 || (ema200[i] !== null && c.close < ema200[i]);
+        const htfOk = !cfg.useHtfSt || htfT === -1;
+        if (emaOk && htfOk) {
+          const sweepSL = c.high * (1 + slBufFrac);
+          tryEnter(-1, "LIQ", c.close, sweepSL, `LIQ BSL SWEEP (${fPx(sweptSellLvl)}) SELL`);
+        }
+      }
+    }
+
+    if (posDir === 0 && allowST) {
+      if (buyFlip) {
+        const emaOk = !cfg.useEma200 || (ema200[i] !== null && c.close > ema200[i]);
+        const htfOk = !cfg.useHtfSt || htfT === 1;
+        if (emaOk && htfOk && st.up[i] !== null && st.up[i] < c.close) {
+          tryEnter(1, "ST", c.close, st.up[i], "SUPERTREND BUY");
+        }
+      } else if (sellFlip) {
+        const emaOk = !cfg.useEma200 || (ema200[i] !== null && c.close < ema200[i]);
+        const htfOk = !cfg.useHtfSt || htfT === -1;
+        if (emaOk && htfOk && st.dn[i] !== null && st.dn[i] > c.close) {
+          tryEnter(-1, "ST", c.close, st.dn[i], "SUPERTREND SELL");
+        }
       }
     }
   }
@@ -320,16 +491,43 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
   }
 
   const lastIdx = n - 1;
+  const lastPrice = candles[lastIdx].close;
   const lastTrend = st.trend[lastIdx];
   const lastStLine = lastTrend === 1 ? st.up[lastIdx] : st.dn[lastIdx];
   const lastEma = ema200[lastIdx];
   const lastHtfTrend = getHtfTrendAt(candles[lastIdx].time);
 
+  // Live Open Trade Profit Metrics
+  let openPnl = null;
+  let openPnlPct = null;
+  let openR = null;
+  let lockedPnl = null;
+  let notionalUsd = null;
+  if (posDir !== 0 && activeEntry && activeQty) {
+    const gross = (posDir === 1 ? lastPrice - activeEntry : activeEntry - lastPrice) * activeQty;
+    const fee = (activeEntry + lastPrice) * activeQty * (cfg.feePct / 200);
+    openPnl = gross - fee;
+    openPnlPct = ((posDir === 1 ? lastPrice - activeEntry : activeEntry - lastPrice) / activeEntry) * 100;
+    openR = activeRiskUsd > 0 ? openPnl / activeRiskUsd : 0;
+    notionalUsd = activeEntry * activeQty;
+    if (activeSL !== null) {
+      const slGross = (posDir === 1 ? activeSL - activeEntry : activeEntry - activeSL) * activeQty;
+      const slFee = (activeEntry + activeSL) * activeQty * (cfg.feePct / 200);
+      lockedPnl = slGross - slFee;
+    }
+  }
+
+  // Nearest active unswept BSL (above price) & SSL (below price)
+  const aboveBsl = bslLevels.filter((l) => l.price > lastPrice).sort((a, b) => a.price - b.price);
+  const belowSsl = sslLevels.filter((l) => l.price < lastPrice).sort((a, b) => b.price - a.price);
+  const nearestBsl = aboveBsl[0]?.price ?? null;
+  const nearestSsl = belowSsl[0]?.price ?? null;
+
   return {
     ready: true,
     symbol: cfg.symbol,
-    lastPrice: candles[lastIdx].close,
-    prevPrice: candles[lastIdx - 1]?.close ?? candles[lastIdx].close,
+    lastPrice,
+    prevPrice: candles[lastIdx - 1]?.close ?? lastPrice,
     events: events.reverse(),
     trades: trades.reverse(),
     markers,
@@ -338,16 +536,28 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
       stTrend: lastTrend, // 1 UP, -1 DOWN
       stLine: lastStLine,
       ema200: lastEma,
-      emaBias: lastEma !== null ? (candles[lastIdx].close > lastEma ? "BULL" : "BEAR") : "WAIT",
+      emaBias: lastEma !== null ? (lastPrice > lastEma ? "BULL" : "BEAR") : "WAIT",
       htfBias: lastHtfTrend === 1 ? "BULL" : lastHtfTrend === -1 ? "BEAR" : "WAIT",
       posDir,
+      activeSource,
       activeEntry,
+      activeEntryTime,
       activeSL,
+      activeTP,
       activeSlDist,
       activeQty,
+      activeRiskUsd,
+      notionalUsd,
+      openPnl,
+      openPnlPct,
+      openR,
+      lockedPnl,
       beHit,
       slTrailed,
+      nearestBsl,
+      nearestSsl,
+      lastSweepInfo,
     },
-    stats: { totalTrades, wins, losses, winRate, profitFactor, netPnl },
+    stats: { totalTrades, wins, losses, winRate, profitFactor, netPnl, skippedSignals },
   };
 }
