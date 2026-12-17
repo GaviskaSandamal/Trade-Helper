@@ -9,3 +9,4 @@ Thumbs.db
 signal-app-v2/logs/
 **/telegram_config.json
 **/ntfy_config.json
+.ntfy-cache/

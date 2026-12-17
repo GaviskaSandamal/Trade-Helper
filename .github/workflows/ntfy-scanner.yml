@@ -1,0 +1,60 @@
+name: 24/7 NTFY Signal Scanner
+
+on:
+  schedule:
+    # Runs every 10 minutes (24/7, free on public GitHub repos)
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      test_push:
+        description: "Send a test push notification to your ntfy phone app"
+        type: boolean
+        default: true
+      timeframe:
+        description: "Timeframe to scan"
+        type: choice
+        default: "1h"
+        options:
+          - "1h"
+          - "15m"
+          - "5m"
+          - "4h"
+
+concurrency:
+  group: ntfy-signal-scanner
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Restore sent-alerts cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ntfy-cache
+          key: ntfy-state-${{ github.run_id }}
+          restore-keys: |
+            ntfy-state-
+
+      - name: Run 6-coin SuperTrend v2 scanner
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          SCAN_TF: ${{ inputs.timeframe || '1h' }}
+          STRATEGY_MODE: supertrend
+          TEST_PUSH: ${{ inputs.test_push || 'false' }}
+        run: node scripts/ntfy_scanner.mjs
+
+      - name: Save sent-alerts cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ntfy-cache
+          key: ntfy-state-${{ github.run_id }}
