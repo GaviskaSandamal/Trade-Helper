@@ -6,7 +6,8 @@ import {
   runStrategyV2,
 } from "../signal-app-v2/js/strategy_v2.js";
 
-const NTFY_TOPIC = (process.env.NTFY_TOPIC || "").trim().replace(/[^a-zA-Z0-9_-]/g, "");
+const RAW_NTFY_TOPIC = (process.env.NTFY_TOPIC || "").trim();
+const NTFY_TOPIC = RAW_NTFY_TOPIC.replace(/^https?:\/\/[^/]+\//i, "").replace(/[^a-zA-Z0-9_-]/g, "");
 const NTFY_SERVER = (process.env.NTFY_SERVER || "https://ntfy.sh").replace(/\/+$/, "");
 const SCAN_TF = (process.env.SCAN_TF || "1h").trim();
 const HTF_MAP = { "5m": "15m", "15m": "1h", "1h": "4h", "4h": "1d" };
@@ -148,9 +149,10 @@ function formatEventNotification(symbol, ev) {
     SL_ADJ: "triangular_ruler",
     CLOSE: "white_check_mark",
   };
+  const lotPart = ev.lots ? ` ${Number(ev.lots.toFixed(4))} lot` : "";
   const actionLine =
     ev.type === "BUY" || ev.type === "SELL"
-      ? `XM Action: Open ${ev.type} on ${symbol} & set SL`
+      ? `XM Action: Open ${ev.type}${lotPart} on ${symbol} & set SL`
       : ev.type === "TP1"
         ? `XM Action: Move SL to ${fmtPx(ev.price)} (BE+ Locked)`
         : ev.type === "SL_ADJ"

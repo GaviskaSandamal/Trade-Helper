@@ -6,13 +6,24 @@
 
 export const SCANNER_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
 
+// Standard XM Crypto CFD Contract Sizes (units/tokens per 1.00 XM Lot)
+export const DEFAULT_XM_CONTRACT_SIZES = {
+  BTCUSDT: 1,
+  ETHUSDT: 1,
+  SOLUSDT: 10,
+  BNBUSDT: 1,
+  XRPUSDT: 1000,
+  DOGEUSDT: 10000,
+};
+
+// Default Position Size in XM Lots (actual units = XM Lot * Contract Size)
 export const DEFAULT_COIN_LOTS = {
   BTCUSDT: 0.01,
   ETHUSDT: 0.1,
-  SOLUSDT: 1,
+  SOLUSDT: 0.1,
   BNBUSDT: 0.3,
-  XRPUSDT: 100,
-  DOGEUSDT: 1000,
+  XRPUSDT: 0.1,
+  DOGEUSDT: 0.1,
 };
 
 export const DEFAULT_CONFIG_V2 = {
@@ -33,8 +44,10 @@ export const DEFAULT_CONFIG_V2 = {
   liqSlBufferPct: 0.1,
   liqTpR: 2.0,
   liqMaxLevels: 4,
-  sizingMode: "lots", // "lots" (per-coin lots) | "usd" (fixed USD notional)
+  sizingMode: "lots", // "lots" (per-coin XM lots) | "usd" (fixed USD notional)
+  sizingVersion: 2,
   coinLots: { ...DEFAULT_COIN_LOTS },
+  xmContractSizes: { ...DEFAULT_XM_CONTRACT_SIZES },
   positionSizeUsd: 200,
   maxLossUsd: 6.0,
   feePct: 0.08,
@@ -106,13 +119,20 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
     ...DEFAULT_CONFIG_V2,
     ...cfgInput,
     coinLots: { ...DEFAULT_COIN_LOTS, ...(cfgInput.coinLots || {}) },
+    xmContractSizes: { ...DEFAULT_XM_CONTRACT_SIZES, ...(cfgInput.xmContractSizes || {}) },
   };
-  const getOrderQty = (entryPrice) => {
+  const contractSize = (() => {
+    const cs = Number(cfg.xmContractSizes[cfg.symbol]);
+    return Number.isFinite(cs) && cs > 0 ? cs : (DEFAULT_XM_CONTRACT_SIZES[cfg.symbol] || 1);
+  })();
+  const getOrderSizing = (entryPrice) => {
     if (cfg.sizingMode === "usd") {
-      return entryPrice > 0 ? (Number(cfg.positionSizeUsd) || 0) / entryPrice : 0;
+      const qty = entryPrice > 0 ? (Number(cfg.positionSizeUsd) || 0) / entryPrice : 0;
+      return { qty, lots: contractSize > 0 ? qty / contractSize : qty };
     }
-    const lot = Number(cfg.coinLots[cfg.symbol]);
-    return Number.isFinite(lot) && lot > 0 ? lot : 0;
+    const lots = Number(cfg.coinLots[cfg.symbol]);
+    const validLots = Number.isFinite(lots) && lots > 0 ? lots : 0;
+    return { qty: validLots * contractSize, lots: validLots };
   };
   const n = candles.length;
   if (n < 210) {
@@ -150,6 +170,7 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
   let activeTP = null;
   let activeSlDist = null;
   let activeQty = 0;
+  let activeLots = 0;
   let activeRiskUsd = 0;
   let activeEntryTime = null;
   let beHit = false;
@@ -194,6 +215,7 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
       entry: activeEntry,
       exit: exitPrice,
       qty: activeQty,
+      lots: activeLots,
       notionalUsd: activeEntry * activeQty,
       riskUsd: activeRiskUsd,
       fee,
@@ -216,7 +238,7 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
     });
 
     posDir = 0; activeSource = null; activeEntry = null; activeSL = null; activeTP = null;
-    activeSlDist = null; activeQty = 0; activeRiskUsd = 0; activeEntryTime = null; beHit = false; slTrailed = false;
+    activeSlDist = null; activeQty = 0; activeLots = 0; activeRiskUsd = 0; activeEntryTime = null; beHit = false; slTrailed = false;
   };
 
   // Seed initial swing liquidity pools prior to trading start index
@@ -385,7 +407,7 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
     const tryEnter = (dir, source, candEntry, candSL, extraTag) => {
       const candSlDist = dir === 1 ? candEntry - candSL : candSL - candEntry;
       if (candSlDist <= 0) return false;
-      const candQty = getOrderQty(candEntry);
+      const { qty: candQty, lots: candLots } = getOrderSizing(candEntry);
       if (candQty <= 0) {
         skippedSignals++;
         return false;
@@ -401,12 +423,15 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
       activeTP = source === "LIQ" && liqTpR > 0 ? (dir === 1 ? candEntry + candSlDist * liqTpR : candEntry - candSlDist * liqTpR) : null;
       activeSlDist = candSlDist;
       activeQty = candQty;
+      activeLots = candLots;
       activeRiskUsd = candSlLoss;
       activeEntryTime = c.time;
       posDir = dir; beHit = false; slTrailed = false;
 
       const isLiq = source === "LIQ";
       const dirName = dir === 1 ? "BUY" : "SELL";
+      const lotStr = Number(activeLots.toFixed(4)).toString();
+      const baseCoin = cfg.symbol.replace(/USDT$/i, "");
       markers.push({
         time: c.time,
         position: dir === 1 ? "belowBar" : "aboveBar",
@@ -423,7 +448,9 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
         time: c.time,
         price: activeEntry,
         sl: activeSL,
-        msg: `[${cfg.symbol}] ${extraTag} @ ${fPx(activeEntry)} | SL: ${fPx(activeSL)}${tpPart} | Lot: ${activeQty} ($${(activeEntry * activeQty).toFixed(0)}) | Risk: $${activeRiskUsd.toFixed(2)}`,
+        lots: activeLots,
+        qty: activeQty,
+        msg: `[${cfg.symbol}] ${extraTag} @ ${fPx(activeEntry)} | SL: ${fPx(activeSL)}${tpPart} | XM Lot: ${lotStr} (${activeQty} ${baseCoin}, $${(activeEntry * activeQty).toFixed(0)}) | Risk: $${activeRiskUsd.toFixed(2)}`,
       });
       return true;
     };
@@ -546,6 +573,8 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
       activeTP,
       activeSlDist,
       activeQty,
+      activeLots,
+      contractSize,
       activeRiskUsd,
       notionalUsd,
       openPnl,

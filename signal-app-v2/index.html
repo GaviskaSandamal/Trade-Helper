@@ -205,7 +205,7 @@
           <div class="cfg-grid">
             <label>Sizing Mode
               <select id="cfg_sizingMode" class="cfg-select">
-                <option value="lots">Per-Coin Lots</option>
+                <option value="lots">Per-Coin XM Lots</option>
                 <option value="usd">Fixed USD ($)</option>
               </select>
             </label>
@@ -226,14 +226,14 @@
           </div>
         </div>
         <div id="cfg_lotsSection" class="cfg-section">
-          <h4>Per-Coin Position Lots (0 = Disable Coin)</h4>
+          <h4>XM Position Lots (0 = Disable Coin)</h4>
           <div class="cfg-grid">
-            <label>BTCUSDT Lot <input type="number" id="cfg_lot_BTCUSDT" step="any" min="0" /></label>
-            <label>ETHUSDT Lot <input type="number" id="cfg_lot_ETHUSDT" step="any" min="0" /></label>
-            <label>SOLUSDT Lot <input type="number" id="cfg_lot_SOLUSDT" step="any" min="0" /></label>
-            <label>BNBUSDT Lot <input type="number" id="cfg_lot_BNBUSDT" step="any" min="0" /></label>
-            <label>XRPUSDT Lot <input type="number" id="cfg_lot_XRPUSDT" step="any" min="0" /></label>
-            <label>DOGEUSDT Lot <input type="number" id="cfg_lot_DOGEUSDT" step="any" min="0" /></label>
+            <label>BTCUSD Lot <small>(1 lot=1)</small> <input type="number" id="cfg_lot_BTCUSDT" step="0.01" min="0" /></label>
+            <label>ETHUSD Lot <small>(1 lot=1)</small> <input type="number" id="cfg_lot_ETHUSDT" step="0.01" min="0" /></label>
+            <label>SOLUSD Lot <small>(1 lot=10)</small> <input type="number" id="cfg_lot_SOLUSDT" step="0.01" min="0" /></label>
+            <label>BNBUSD Lot <small>(1 lot=1)</small> <input type="number" id="cfg_lot_BNBUSDT" step="0.01" min="0" /></label>
+            <label>XRPUSD Lot <small>(1 lot=1000)</small> <input type="number" id="cfg_lot_XRPUSDT" step="0.01" min="0" /></label>
+            <label>DOGEUSD Lot <small>(1 lot=10000)</small> <input type="number" id="cfg_lot_DOGEUSDT" step="0.01" min="0" /></label>
           </div>
         </div>
         <div class="cfg-section">

@@ -1,5 +1,5 @@
 import { MultiCoinBinanceFeed } from "./binance_multi.js";
-import { DEFAULT_COIN_LOTS, DEFAULT_CONFIG_V2, SCANNER_SYMBOLS, runStrategyV2 } from "./strategy_v2.js";
+import { DEFAULT_COIN_LOTS, DEFAULT_CONFIG_V2, DEFAULT_XM_CONTRACT_SIZES, SCANNER_SYMBOLS, runStrategyV2 } from "./strategy_v2.js";
 import { alerts } from "./alerts.js";
 
 const STORAGE_KEY = "st_v2_config";
@@ -67,9 +67,10 @@ async function sendNtfyAlertForEvent(ev) {
     SL_ADJ: "triangular_ruler",
     CLOSE: "white_check_mark",
   };
+  const lotPart = ev.lots ? ` ${Number(ev.lots.toFixed(4))} lot` : "";
   const actionLine =
     ev.type === "BUY" || ev.type === "SELL"
-      ? `XM Action: Open ${ev.type} on ${ev.symbol} & set SL`
+      ? `XM Action: Open ${ev.type}${lotPart} on ${ev.symbol} & set SL`
       : ev.type === "TP1"
         ? `XM Action: Move SL to ${fmtPx(ev.price)} (BE+ Locked)`
         : ev.type === "SL_ADJ"
@@ -185,13 +186,30 @@ async function sendTelegramAlertForEvent(ev) {
 function loadConfig() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+    let coinLots = { ...DEFAULT_COIN_LOTS, ...(saved.coinLots || {}) };
+    const xmContractSizes = { ...DEFAULT_XM_CONTRACT_SIZES, ...(saved.xmContractSizes || {}) };
+    // Auto-migrate v1 token-quantity defaults to true XM Lots
+    if ((saved.sizingVersion || 1) < 2 && saved.coinLots) {
+      for (const sym of SCANNER_SYMBOLS) {
+        const cs = xmContractSizes[sym] || 1;
+        if (cs > 1 && Number(saved.coinLots[sym]) >= cs / 20) {
+          coinLots[sym] = Number((Number(saved.coinLots[sym]) / cs).toFixed(4));
+        }
+      }
+    }
     return {
       ...DEFAULT_CONFIG_V2,
       ...saved,
-      coinLots: { ...DEFAULT_COIN_LOTS, ...(saved.coinLots || {}) },
+      sizingVersion: 2,
+      coinLots,
+      xmContractSizes,
     };
   } catch {
-    return { ...DEFAULT_CONFIG_V2, coinLots: { ...DEFAULT_COIN_LOTS } };
+    return {
+      ...DEFAULT_CONFIG_V2,
+      coinLots: { ...DEFAULT_COIN_LOTS },
+      xmContractSizes: { ...DEFAULT_XM_CONTRACT_SIZES },
+    };
   }
 }
 
@@ -342,7 +360,7 @@ function recomputeAndRender(data, updatedSym) {
   document.getElementById("statPnlLabel").textContent =
     config.sizingMode === "usd"
       ? `Net PnL ($${config.positionSizeUsd} • SL ≤ $${config.maxLossUsd})`
-      : `Net PnL (Per-Coin Lots • SL ≤ $${config.maxLossUsd})`;
+      : `Net PnL (XM Lots • SL ≤ $${config.maxLossUsd})`;
   const pnlEl = document.getElementById("statPnl");
   pnlEl.textContent = fmtUsd(totPnl);
   pnlEl.className = `stat-val ${totPnl >= 0 ? "up" : "down"}`;
@@ -673,7 +691,9 @@ function renderActiveCoin(fit) {
       ctLocked.className = "";
     }
 
-    document.getElementById("ctSize").textContent = `${fmtQty(st.activeQty)} lot ($${st.notionalUsd.toFixed(0)})`;
+    const baseCoin = activeSymbol.replace(/USDT$/i, "");
+    const lotDisp = st.activeLots !== undefined ? fmtQty(st.activeLots) : fmtQty(st.activeQty);
+    document.getElementById("ctSize").textContent = `${lotDisp} XM lot • ${fmtQty(st.activeQty)} ${baseCoin} ($${st.notionalUsd.toFixed(0)})`;
     document.getElementById("ctOpened").textContent = st.activeEntryTime ? `${fmtDateTime(st.activeEntryTime)} (${fmtDuration(st.activeEntryTime)})` : "-";
   } else {
     livePnlEl.textContent = "$0.00";
@@ -712,7 +732,7 @@ function renderActiveCoin(fit) {
     sslEl.textContent = "-";
     sslEl.className = "";
   }
-  const lotTxt = config.sizingMode === "lots" ? `Lot: ${config.coinLots[activeSymbol] ?? 0} • ` : `Size: $${config.positionSizeUsd} • `;
+  const lotTxt = config.sizingMode === "lots" ? `XM Lot: ${config.coinLots[activeSymbol] ?? 0} • ` : `Size: $${config.positionSizeUsd} • `;
   const skipTxt = r.stats.skippedSignals > 0 ? ` • Skip: ${r.stats.skippedSignals}` : "";
   document.getElementById("coinStats").textContent = `${lotTxt}${r.stats.wins}W / ${r.stats.losses}L • WR ${r.stats.winRate.toFixed(1)}% • PF ${r.stats.profitFactor.toFixed(2)} • ${r.stats.netPnl >= 0 ? "+" : ""}$${r.stats.netPnl.toFixed(2)}${skipTxt}`;
 
@@ -993,7 +1013,7 @@ document.getElementById("btnSaveSettings").addEventListener("click", () => {
 });
 
 document.getElementById("btnResetSettings").addEventListener("click", () => {
-  config = { ...DEFAULT_CONFIG_V2, coinLots: { ...DEFAULT_COIN_LOTS }, symbol: activeSymbol };
+  config = { ...DEFAULT_CONFIG_V2, coinLots: { ...DEFAULT_COIN_LOTS }, xmContractSizes: { ...DEFAULT_XM_CONTRACT_SIZES }, symbol: activeSymbol };
   localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
   tfSel.value = config.tf;
   modeSel.value = config.strategyMode;
