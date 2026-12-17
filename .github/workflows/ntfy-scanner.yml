@@ -2,8 +2,8 @@ name: 24/7 NTFY Signal Scanner
 
 on:
   schedule:
-    # Runs every 10 minutes (24/7, free on public GitHub repos)
-    - cron: "*/10 * * * *"
+    # Runs every 5 minutes (24/7, free on public GitHub repos)
+    - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       test_push:
@@ -13,11 +13,11 @@ on:
       timeframe:
         description: "Timeframe to scan"
         type: choice
-        default: "1h"
+        default: "5m"
         options:
-          - "1h"
-          - "15m"
           - "5m"
+          - "15m"
+          - "1h"
           - "4h"
 
 concurrency:
@@ -47,8 +47,9 @@ jobs:
       - name: Run 6-coin SuperTrend v2 scanner
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          SCAN_TF: ${{ inputs.timeframe || '1h' }}
+          SCAN_TF: ${{ inputs.timeframe || '5m' }}
           STRATEGY_MODE: supertrend
+          LOOKBACK_MINUTES: "20"
           TEST_PUSH: ${{ inputs.test_push || 'false' }}
         run: node scripts/ntfy_scanner.mjs
 
