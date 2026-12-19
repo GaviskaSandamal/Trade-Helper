@@ -285,13 +285,15 @@ function loadConfig() {
         }
       }
     }
-    // Auto-migrate v2 -> v3 optimized defaults (Auto Risk Sizing + ST 3.5 + BE 1.5R)
+    // Auto-migrate v2 -> v3 -> v4 optimized 5m win-rate defaults
     const upgradeV3 = (saved.sizingVersion || 1) < 3;
+    const upgradeV4 = (saved.sizingVersion || 1) < 4;
     return {
       ...DEFAULT_CONFIG_V2,
       ...saved,
       ...(upgradeV3 ? { sizingMode: "risk", stMult: 3.5, beTriggerR: 1.5, beLockR: 0.2 } : {}),
-      sizingVersion: 3,
+      ...(upgradeV4 ? { useHtfSt: true, beTriggerR: 1.0, liqTpR: 1.5, liqMinWickRatio: 0.45, maxSpreadPctOfSl: 15 } : {}),
+      sizingVersion: 4,
       coinLots,
       xmContractSizes,
     };

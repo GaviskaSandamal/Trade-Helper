@@ -4,8 +4,8 @@
 // 100% SL-Only Trailing Exit ($6.00 Max Loss, Zero TP Needed)
 // ============================================================================
 
-// Paused: "GOLD", "US500"
-export const SCANNER_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
+// Paused: "SOLUSDT", "GOLD", "US500"
+export const SCANNER_SYMBOLS = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
 export const MT5_FEED_SYMBOLS = [];
 
 // Standard XM CFD Contract Sizes (units/tokens per 1.00 XM Lot)
@@ -53,22 +53,22 @@ export const DEFAULT_CONFIG_V2 = {
   stMult: 3.5,
   useEma200: true,
   emaLen: 200,
-  useHtfSt: false, // Best OFF on 1h; ON recommended for 5m/15m
+  useHtfSt: true, // ON recommended for 5m/15m
   useBe: true,
-  beTriggerR: 1.5,
+  beTriggerR: 1.0,
   beLockR: 0.2,
   liqPivotLen: 5,
-  liqMinWickRatio: 0.35,
+  liqMinWickRatio: 0.45,
   liqSlBufferPct: 0.1,
-  liqTpR: 2.0,
+  liqTpR: 1.5,
   liqMaxLevels: 4,
   sizingMode: "risk", // "risk" (auto XM lots for target $ risk) | "lots" (per-coin XM lots) | "usd" (fixed USD notional)
-  sizingVersion: 3,
+  sizingVersion: 4,
   coinLots: { ...DEFAULT_COIN_LOTS },
   xmContractSizes: { ...DEFAULT_XM_CONTRACT_SIZES },
   xmSpreadPct: { ...DEFAULT_XM_SPREAD_PCT },
   useXmSpreadGuard: true,
-  maxSpreadPctOfSl: 20, // Skip trade if XM spread > 20% of SL distance
+  maxSpreadPctOfSl: 15, // Skip trade if XM spread > 15% of SL distance
   positionSizeUsd: 200,
   maxLossUsd: 6.0,
   feePct: 0.08,
