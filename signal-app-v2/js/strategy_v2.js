@@ -50,12 +50,12 @@ export const DEFAULT_CONFIG_V2 = {
   htfTf: "4h",
   strategyMode: "supertrend", // "supertrend" | "liquidity" | "both"
   stPeriod: 10,
-  stMult: 3.5,
-  useEma200: true,
+  stMult: 3.0,
+  useEma200: false,
   emaLen: 200,
   useHtfSt: false, // Best OFF on 1h; ON recommended for 5m/15m
   useBe: true,
-  beTriggerR: 1.5,
+  beTriggerR: 1.0,
   beLockR: 0.2,
   liqPivotLen: 5,
   liqMinWickRatio: 0.35,
@@ -63,7 +63,7 @@ export const DEFAULT_CONFIG_V2 = {
   liqTpR: 2.0,
   liqMaxLevels: 4,
   sizingMode: "risk", // "risk" (auto XM lots for target $ risk) | "lots" (per-coin XM lots) | "usd" (fixed USD notional)
-  sizingVersion: 3,
+  sizingVersion: 4,
   coinLots: { ...DEFAULT_COIN_LOTS },
   xmContractSizes: { ...DEFAULT_XM_CONTRACT_SIZES },
   xmSpreadPct: { ...DEFAULT_XM_SPREAD_PCT },

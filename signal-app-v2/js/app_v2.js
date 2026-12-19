@@ -285,13 +285,15 @@ function loadConfig() {
         }
       }
     }
-    // Auto-migrate v2 -> v3 optimized defaults (Auto Risk Sizing + ST 3.5 + BE 1.5R)
+    // Auto-migrate v2 -> v3 -> v4 (ST 3.0 + BE 1.0R + Pure ST)
     const upgradeV3 = (saved.sizingVersion || 1) < 3;
+    const upgradeV4 = (saved.sizingVersion || 1) < 4;
     return {
       ...DEFAULT_CONFIG_V2,
       ...saved,
       ...(upgradeV3 ? { sizingMode: "risk", stMult: 3.5, beTriggerR: 1.5, beLockR: 0.2 } : {}),
-      sizingVersion: 3,
+      ...(upgradeV4 ? { stMult: 3.0, beTriggerR: 1.0, useEma200: false } : {}),
+      sizingVersion: 4,
       coinLots,
       xmContractSizes,
     };
