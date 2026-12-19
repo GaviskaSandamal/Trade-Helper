@@ -22,10 +22,11 @@ const DEFAULT_MT5_CONFIG = {
   tradeBe: true,
   tradeTrail: true,
   tradeClose: true,
-  allowedSymbols: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "GOLD", "US500"],
+  // Paused: "GOLD", "US500"
+  allowedSymbols: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"],
 };
 
-const MT5_FEED_SYMBOLS = ["BTCUSDT", "GOLD", "US500", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
+const MT5_FEED_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
 let mt5SyncCursor = 0;
 const YAHOO_FALLBACK_MAP = {
   GOLD: "GC=F",
@@ -761,9 +762,10 @@ http.createServer(async (req, res) => {
     let fullSentThisPoll = 0;
     let deltaSentThisPoll = 0;
     const totalSyms = MT5_FEED_SYMBOLS.length;
-    // Always prioritize BTC, GOLD & US500 if missing, then round-robin all 8
+    // Always prioritize BTC if missing, then round-robin active symbols
     const ordered = [];
-    for (const prio of ["BTCUSDT", "GOLD", "US500"]) {
+    for (const prio of ["BTCUSDT"]) {
+      if (!MT5_FEED_SYMBOLS.includes(prio)) continue;
       const hasMain = mt5CandleStore[`${prio}|${mt5WantedTfs.tf}`]?.candles?.length >= 50;
       if (!hasMain) ordered.push(prio);
     }
