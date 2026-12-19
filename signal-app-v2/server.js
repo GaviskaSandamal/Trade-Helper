@@ -11,6 +11,229 @@ const TRADES_JSON = path.join(LOGS_DIR, "trades_history.json");
 const TRADES_CSV = path.join(LOGS_DIR, "trades_history.csv");
 const TG_CONFIG_FILE = path.join(LOGS_DIR, "telegram_config.json");
 const NTFY_CONFIG_FILE = path.join(LOGS_DIR, "ntfy_config.json");
+const MT5_CONFIG_FILE = path.join(LOGS_DIR, "mt5_config.json");
+const MT5_LOG_FILE = path.join(LOGS_DIR, "mt5_exec_log.json");
+
+const DEFAULT_MT5_CONFIG = {
+  enabled: false,
+  maxRiskUsd: 6.0,
+  maxSpreadPctOfSl: 20, // Skip trade if live XM spread > 20% of SL distance
+  tradeEntry: true,
+  tradeBe: true,
+  tradeTrail: true,
+  tradeClose: true,
+  allowedSymbols: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "GOLD", "US500"],
+};
+
+const MT5_FEED_SYMBOLS = ["BTCUSDT", "GOLD", "US500", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
+let mt5SyncCursor = 0;
+const YAHOO_FALLBACK_MAP = {
+  GOLD: "GC=F",
+  US500: "ES=F",
+};
+const mt5CandleStore = {}; // key: `${sym}|${tf}` -> { candles, updatedAt, xmSymbol }
+const mt5SyncLastSent = {}; // key: `${sym}|${tf}` -> timestamp ms
+let mt5WantedTfs = { tf: "1h", htf: "4h" };
+const yahooCache = {}; // key: `${sym}|${tf}` -> { candles, fetchedAt }
+
+function parseCsvCandles(text) {
+  const out = [];
+  const lines = String(text || "").split(/\r?\n/);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    const p = line.split(",");
+    if (p.length < 5) continue;
+    const time = Math.floor(Number(p[0]));
+    const open = parseFloat(p[1]);
+    const high = parseFloat(p[2]);
+    const low = parseFloat(p[3]);
+    const close = parseFloat(p[4]);
+    const volume = p.length >= 6 ? parseFloat(p[5]) || 0 : 0;
+    if (!Number.isFinite(time) || !Number.isFinite(open) || !Number.isFinite(close) || time <= 0) continue;
+    out.push({ time, open, high, low, close, volume, isClosed: true });
+  }
+  out.sort((a, b) => a.time - b.time);
+  if (out.length > 0) out[out.length - 1].isClosed = false;
+  return out;
+}
+
+function upsertCandleSeries(existing, incoming, maxBars = 800) {
+  const map = new Map();
+  for (const c of existing || []) map.set(c.time, c);
+  for (const c of incoming || []) map.set(c.time, c);
+  const merged = Array.from(map.values()).sort((a, b) => a.time - b.time);
+  const sliced = merged.length > maxBars ? merged.slice(-maxBars) : merged;
+  for (let i = 0; i < sliced.length; i++) {
+    sliced[i].isClosed = i < sliced.length - 1;
+  }
+  return sliced;
+}
+
+function aggregateCandles(candles, factorSec) {
+  const buckets = new Map();
+  for (const c of candles) {
+    const bTime = Math.floor(c.time / factorSec) * factorSec;
+    const prev = buckets.get(bTime);
+    if (!prev) {
+      buckets.set(bTime, { ...c, time: bTime });
+    } else {
+      prev.high = Math.max(prev.high, c.high);
+      prev.low = Math.min(prev.low, c.low);
+      prev.close = c.close;
+      prev.volume += c.volume || 0;
+    }
+  }
+  const out = Array.from(buckets.values()).sort((a, b) => a.time - b.time);
+  for (let i = 0; i < out.length; i++) out[i].isClosed = i < out.length - 1;
+  return out;
+}
+
+function fetchYahooCandles(appSym, tf) {
+  return new Promise((resolve) => {
+    const yahooSym = YAHOO_FALLBACK_MAP[appSym];
+    if (!yahooSym) return resolve([]);
+    const cacheKey = `${appSym}|${tf}`;
+    const cached = yahooCache[cacheKey];
+    if (cached && Date.now() - cached.fetchedAt < 15000) {
+      return resolve(cached.candles);
+    }
+
+    const tfMap = {
+      "5m": { interval: "5m", range: "5d", aggSec: 0 },
+      "15m": { interval: "15m", range: "1mo", aggSec: 0 },
+      "1h": { interval: "60m", range: "3mo", aggSec: 0 },
+      "4h": { interval: "60m", range: "6mo", aggSec: 4 * 3600 },
+    };
+    const spec = tfMap[tf] || tfMap["1h"];
+    const urlPath = `/v8/finance/chart/${encodeURIComponent(yahooSym)}?interval=${spec.interval}&range=${spec.range}&includePrePost=true`;
+
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      resolve(val);
+    };
+
+    const req = https.request(
+      {
+        hostname: "query1.finance.yahoo.com",
+        path: urlPath,
+        method: "GET",
+        family: 4,
+        headers: { "User-Agent": "Mozilla/5.0" },
+        timeout: 5000,
+      },
+      (res) => {
+        let data = "";
+        res.on("data", (chunk) => { data += chunk; });
+        res.on("end", () => {
+          try {
+            const json = JSON.parse(data || "{}");
+            const r = json?.chart?.result?.[0];
+            const ts = r?.timestamp || [];
+            const q = r?.indicators?.quote?.[0] || {};
+            let candles = [];
+            for (let i = 0; i < ts.length; i++) {
+              const o = q.open?.[i], h = q.high?.[i], l = q.low?.[i], c = q.close?.[i];
+              if (o == null || h == null || l == null || c == null) continue;
+              candles.push({
+                time: Math.floor(Number(ts[i])),
+                open: Number(o),
+                high: Number(h),
+                low: Number(l),
+                close: Number(c),
+                volume: Number(q.volume?.[i] || 0),
+                isClosed: true,
+              });
+            }
+            if (spec.aggSec > 0) candles = aggregateCandles(candles, spec.aggSec);
+            if (candles.length > 800) candles = candles.slice(-800);
+            if (candles.length > 0) candles[candles.length - 1].isClosed = false;
+            yahooCache[cacheKey] = { candles, fetchedAt: Date.now() };
+            done(candles);
+          } catch (_) {
+            done(cached?.candles || []);
+          }
+        });
+      }
+    );
+    const hardTimer = setTimeout(() => {
+      req.destroy();
+      yahooCache[cacheKey] = { candles: cached?.candles || [], fetchedAt: Date.now() + 45000 };
+      done(cached?.candles || []);
+    }, 3500);
+    req.on("timeout", () => {
+      req.destroy();
+      yahooCache[cacheKey] = { candles: cached?.candles || [], fetchedAt: Date.now() + 45000 };
+      done(cached?.candles || []);
+    });
+    req.on("error", () => {
+      yahooCache[cacheKey] = { candles: cached?.candles || [], fetchedAt: Date.now() + 45000 };
+      done(cached?.candles || []);
+    });
+    req.end();
+  });
+}
+
+function readTextBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+      if (raw.length > 5 * 1024 * 1024) {
+        reject(new Error("Payload too large"));
+        req.destroy();
+      }
+    });
+    req.on("end", () => resolve(raw));
+    req.on("error", reject);
+  });
+}
+
+let mt5Queue = [];
+const mt5ProcessedIds = new Set();
+let mt5LastHeartbeat = 0;
+let mt5AccountInfo = { mode: "", login: "", balance: "", equity: "", server: "" };
+let mt5ExecLogs = (() => {
+  try {
+    if (fs.existsSync(MT5_LOG_FILE)) return JSON.parse(fs.readFileSync(MT5_LOG_FILE, "utf8")) || [];
+  } catch (_) {}
+  return [];
+})();
+
+function loadMt5Config() {
+  try {
+    if (fs.existsSync(MT5_CONFIG_FILE)) {
+      return { ...DEFAULT_MT5_CONFIG, ...JSON.parse(fs.readFileSync(MT5_CONFIG_FILE, "utf8")) };
+    }
+  } catch (_) {}
+  return { ...DEFAULT_MT5_CONFIG };
+}
+
+function saveMt5Config(cfg) {
+  const merged = {
+    ...DEFAULT_MT5_CONFIG,
+    ...cfg,
+    enabled: Boolean(cfg.enabled),
+    maxRiskUsd: Math.max(0.5, Number(cfg.maxRiskUsd) || 6.0),
+    maxSpreadPctOfSl: Math.max(1, Math.min(100, Number(cfg.maxSpreadPctOfSl) || 20)),
+    tradeEntry: cfg.tradeEntry !== false,
+    tradeBe: cfg.tradeBe !== false,
+    tradeTrail: cfg.tradeTrail !== false,
+    tradeClose: cfg.tradeClose !== false,
+    allowedSymbols: Array.isArray(cfg.allowedSymbols) && cfg.allowedSymbols.length ? cfg.allowedSymbols : DEFAULT_MT5_CONFIG.allowedSymbols,
+  };
+  fs.writeFileSync(MT5_CONFIG_FILE, JSON.stringify(merged, null, 2), "utf8");
+  return merged;
+}
+
+function addMt5Log(entry) {
+  mt5ExecLogs.unshift({ time: new Date().toISOString(), ...entry });
+  if (mt5ExecLogs.length > 50) mt5ExecLogs.length = 50;
+  try { fs.writeFileSync(MT5_LOG_FILE, JSON.stringify(mt5ExecLogs, null, 2), "utf8"); } catch (_) {}
+}
 
 const DEFAULT_TG_CONFIG = {
   enabled: false,
@@ -276,7 +499,8 @@ if (!fs.existsSync(TRADES_JSON) || !fs.existsSync(TRADES_CSV)) {
 }
 
 http.createServer(async (req, res) => {
-  const urlPath = (req.url || "/").split("?")[0];
+  const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+  const urlPath = parsedUrl.pathname;
 
   // API: Sync trades into persistent JSON + CSV files
   if (urlPath === "/api/trades/sync" && req.method === "POST") {
@@ -437,6 +661,225 @@ http.createServer(async (req, res) => {
     }
   }
 
+  // API: XM MT5 Auto-Trade Bridge
+  if (urlPath === "/api/mt5/config" && req.method === "GET") {
+    return sendJson(res, 200, { ok: true, config: loadMt5Config() });
+  }
+  if (urlPath === "/api/mt5/config" && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      const saved = saveMt5Config(body || {});
+      console.log(`[MT5] Config updated: enabled=${saved.enabled}, risk=$${saved.maxRiskUsd}, maxSpread=${saved.maxSpreadPctOfSl}%`);
+      return sendJson(res, 200, { ok: true, config: saved });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+  if (urlPath === "/api/mt5/status" && req.method === "GET") {
+    const ageSec = mt5LastHeartbeat ? Math.round((Date.now() - mt5LastHeartbeat) / 1000) : null;
+    return sendJson(res, 200, {
+      ok: true,
+      connected: ageSec !== null && ageSec <= 15,
+      lastHeartbeatSecAgo: ageSec,
+      account: mt5AccountInfo,
+      pendingCount: mt5Queue.length,
+      logs: mt5ExecLogs.slice(0, 15),
+      config: loadMt5Config(),
+    });
+  }
+  if (urlPath === "/api/mt5/command" && req.method === "POST") {
+    try {
+      const cfg = loadMt5Config();
+      const body = await readJsonBody(req);
+      if (!cfg.enabled) return sendJson(res, 200, { ok: true, skipped: "MT5 Auto-Trade disabled" });
+      const mt5Online = mt5LastHeartbeat > 0 && Date.now() - mt5LastHeartbeat <= 15000;
+      if (!mt5Online) return sendJson(res, 200, { ok: true, skipped: "MT5 EA not connected" });
+      const feedSource = String(body.feedSource || "").toUpperCase();
+      if (feedSource !== "XM_MT5") return sendJson(res, 200, { ok: true, skipped: "Binance fallback signal blocked from XM auto-trade" });
+      const id = String(body.id || `cmd-${Date.now()}`).replace(/[|\r\n]/g, "_");
+      const action = String(body.action || "").toUpperCase();
+      const symbol = String(body.symbol || "").toUpperCase();
+      if (!action || !symbol) return sendJson(res, 400, { ok: false, error: "Missing action or symbol" });
+      if (!cfg.allowedSymbols.includes(symbol)) return sendJson(res, 200, { ok: true, skipped: "Symbol not enabled for MT5" });
+      if (mt5ProcessedIds.has(id)) return sendJson(res, 200, { ok: true, duplicate: true });
+
+      const cmd = {
+        id,
+        action,
+        symbol,
+        sl: Number(body.sl) || 0,
+        tp: Number(body.tp) || 0,
+        riskUsd: Number(body.riskUsd) || cfg.maxRiskUsd,
+        maxSpreadPct: cfg.maxSpreadPctOfSl,
+        createdAt: Date.now(),
+      };
+      mt5ProcessedIds.add(id);
+      if (mt5ProcessedIds.size > 500) {
+        const first = mt5ProcessedIds.values().next().value;
+        mt5ProcessedIds.delete(first);
+      }
+      mt5Queue.push(cmd);
+      if (mt5Queue.length > 30) mt5Queue.shift();
+      console.log(`[MT5 QUEUE] ${cmd.action} ${cmd.symbol} | SL=${cmd.sl} | Risk=$${cmd.riskUsd}`);
+      return sendJson(res, 200, { ok: true, queued: cmd });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+  // Plain-text poll endpoint for MQL5 EA (easy to parse in MQL5 without JSON library)
+  if (urlPath === "/api/mt5/poll" && req.method === "GET") {
+    mt5LastHeartbeat = Date.now();
+    const q = parsedUrl.searchParams;
+    if (q.get("login")) {
+      mt5AccountInfo = {
+        mode: q.get("mode") || "DEMO",
+        login: q.get("login") || "",
+        balance: q.get("balance") || "",
+        equity: q.get("equity") || "",
+        server: q.get("server") || "",
+      };
+    }
+    // Drop stale entry commands older than 5 minutes so EA never opens late trades
+    const now = Date.now();
+    mt5Queue = mt5Queue.filter((c) => now - c.createdAt < 5 * 60 * 1000);
+    const lines = mt5Queue.map(
+      (c) => `CMD|${c.id}|${c.action}|${c.symbol}|${c.sl}|${c.tp}|${c.riskUsd}|${c.maxSpreadPct}`
+    );
+    // Clear queue once delivered (EA will ack result)
+    mt5Queue = [];
+
+    // Request live XM MT5 candles (GOLD & US500 prioritized + round-robin so no symbol starves)
+    const wantedList = [mt5WantedTfs.tf];
+    if (mt5WantedTfs.htf && mt5WantedTfs.htf !== mt5WantedTfs.tf) wantedList.push(mt5WantedTfs.htf);
+    let fullSentThisPoll = 0;
+    let deltaSentThisPoll = 0;
+    const totalSyms = MT5_FEED_SYMBOLS.length;
+    // Always prioritize BTC, GOLD & US500 if missing, then round-robin all 8
+    const ordered = [];
+    for (const prio of ["BTCUSDT", "GOLD", "US500"]) {
+      const hasMain = mt5CandleStore[`${prio}|${mt5WantedTfs.tf}`]?.candles?.length >= 50;
+      if (!hasMain) ordered.push(prio);
+    }
+    for (let i = 0; i < totalSyms; i++) {
+      const s = MT5_FEED_SYMBOLS[(mt5SyncCursor + i) % totalSyms];
+      if (!ordered.includes(s)) ordered.push(s);
+    }
+    mt5SyncCursor = (mt5SyncCursor + 1) % totalSyms;
+
+    for (const sym of ordered) {
+      for (const tf of wantedList) {
+        const key = `${sym}|${tf}`;
+        const entry = mt5CandleStore[key];
+        const lastSent = mt5SyncLastSent[key] || 0;
+        const hasFull = entry && entry.candles && entry.candles.length >= 50;
+        if (!hasFull && now - lastSent >= 15000 && fullSentThisPoll < 4) {
+          lines.push(`SYNC|${sym}|${tf}|full`);
+          mt5SyncLastSent[key] = now;
+          fullSentThisPoll++;
+        } else if (hasFull && now - entry.updatedAt >= 10000 && now - lastSent >= 8000 && deltaSentThisPoll < 6) {
+          lines.push(`SYNC|${sym}|${tf}|delta`);
+          mt5SyncLastSent[key] = now;
+          deltaSentThisPoll++;
+        }
+      }
+    }
+
+    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+    return res.end(lines.length ? lines.join("\n") : "NONE");
+  }
+  // Receive live OHLCV candles pushed from XM MT5 EA (plain CSV: time,o,h,l,c,v)
+  if (urlPath === "/api/mt5/candles" && req.method === "POST") {
+    try {
+      const q = parsedUrl.searchParams;
+      const sym = String(q.get("symbol") || "").toUpperCase();
+      const tf = String(q.get("tf") || "1h");
+      const xmSym = String(q.get("xmSym") || sym);
+      const mode = String(q.get("mode") || "full").toLowerCase();
+      if (!sym) return sendJson(res, 400, { ok: false, error: "Missing symbol" });
+      const rawText = await readTextBody(req);
+      const incoming = parseCsvCandles(rawText);
+      if (!incoming.length) return sendJson(res, 200, { ok: true, count: 0 });
+      const key = `${sym}|${tf}`;
+      const prev = mt5CandleStore[key]?.candles || [];
+      const candles = mode === "delta" && prev.length ? upsertCandleSeries(prev, incoming, 800) : incoming.slice(-800);
+      mt5CandleStore[key] = { candles, updatedAt: Date.now(), xmSymbol: xmSym };
+      if (mode === "full") {
+        console.log(`[MT5 CANDLES] Synced ${candles.length} bars for ${sym} (${xmSym}) ${tf}`);
+      }
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+      return res.end(`OK|${candles.length}`);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+  // Serve MT5 live candles (with Yahoo Finance preview fallback when MT5 EA is offline)
+  if (urlPath === "/api/mt5/candles" && req.method === "GET") {
+    const q = parsedUrl.searchParams;
+    const sym = String(q.get("symbol") || "").toUpperCase();
+    const tf = String(q.get("tf") || "1h");
+    const htf = String(q.get("htf") || "4h");
+    if (!sym) return sendJson(res, 400, { ok: false, error: "Missing symbol" });
+    mt5WantedTfs = { tf, htf };
+
+    const mainEntry = mt5CandleStore[`${sym}|${tf}`];
+    const htfEntry = mt5CandleStore[`${sym}|${htf}`];
+    const mt5Fresh = mainEntry && mainEntry.candles.length >= 20 && Date.now() - mainEntry.updatedAt < 120000;
+
+    if (mt5Fresh) {
+      return sendJson(res, 200, {
+        ok: true,
+        symbol: sym,
+        xmSymbol: mainEntry.xmSymbol || sym,
+        source: "XM_MT5",
+        updatedAt: mainEntry.updatedAt,
+        candles: mainEntry.candles,
+        htfCandles: htfEntry?.candles?.length ? htfEntry.candles : [],
+      });
+    }
+
+    if (sym.endsWith("USDT")) {
+      return sendJson(res, 200, {
+        ok: true,
+        symbol: sym,
+        xmSymbol: sym,
+        source: "FALLBACK_BINANCE",
+        updatedAt: Date.now(),
+        candles: [],
+        htfCandles: [],
+      });
+    }
+
+    const [fbMain, fbHtf] = await Promise.all([
+      fetchYahooCandles(sym, tf),
+      fetchYahooCandles(sym, htf),
+    ]);
+    return sendJson(res, 200, {
+      ok: true,
+      symbol: sym,
+      xmSymbol: YAHOO_FALLBACK_MAP[sym] || sym,
+      source: fbMain.length ? "YAHOO_PREVIEW" : "WAITING_MT5",
+      updatedAt: Date.now(),
+      candles: fbMain,
+      htfCandles: fbHtf,
+    });
+  }
+  if (urlPath === "/api/mt5/ack" && req.method === "GET") {
+    const q = parsedUrl.searchParams;
+    const entry = {
+      id: q.get("id") || "",
+      action: q.get("action") || "",
+      symbol: q.get("symbol") || "",
+      status: q.get("status") || "INFO",
+      lot: q.get("lot") || "",
+      spreadPct: q.get("spreadPct") || "",
+      msg: q.get("msg") || "",
+    };
+    addMt5Log(entry);
+    console.log(`[MT5 ACK] ${entry.status} ${entry.action} ${entry.symbol} | Lot=${entry.lot} | ${entry.msg}`);
+    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+    return res.end("OK");
+  }
+
   // API: Download full persistent CSV log
   if (urlPath === "/api/trades/csv" && req.method === "GET") {
     if (!fs.existsSync(TRADES_CSV)) writeTradesFiles(loadSavedTrades());
@@ -453,12 +896,15 @@ http.createServer(async (req, res) => {
   if (!filePath.startsWith(ROOT)) { res.writeHead(403); return res.end("Forbidden"); }
   fs.readFile(filePath, (err, data) => {
     if (err) { res.writeHead(404); return res.end("Not Found"); }
-    res.writeHead(200, { "Content-Type": MIME[path.extname(filePath).toLowerCase()] || "application/octet-stream" });
+    res.writeHead(200, {
+      "Content-Type": MIME[path.extname(filePath).toLowerCase()] || "application/octet-stream",
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+    });
     res.end(data);
   });
 }).listen(PORT, "0.0.0.0", () => {
   console.log("====================================================");
-  console.log("  SuperTrend Pro v2 — 6-Coin Scanner Running!");
+  console.log("  SuperTrend Pro v2 — 8-Asset Scanner (Crypto + GOLD + US500)");
   console.log(`  PC URL     : http://localhost:${PORT}`);
   const nets = os.networkInterfaces();
   for (const k of Object.keys(nets)) {
