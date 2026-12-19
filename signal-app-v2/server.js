@@ -195,6 +195,8 @@ function readTextBody(req) {
 
 let mt5Queue = [];
 const mt5ProcessedIds = new Set();
+const mt5InFlightCmds = new Map(); // id -> { cmd, retries, sentAt } for CLOSE/MODIFY_SL retries
+const MT5_MAX_RETRIES = 2;
 let mt5LastHeartbeat = 0;
 let mt5AccountInfo = { mode: "", login: "", balance: "", equity: "", server: "" };
 let mt5ExecLogs = (() => {
@@ -753,6 +755,16 @@ http.createServer(async (req, res) => {
     const lines = mt5Queue.map(
       (c) => `CMD|${c.id}|${c.action}|${c.symbol}|${c.sl}|${c.tp}|${c.riskUsd}|${c.maxSpreadPct}`
     );
+    // Track CLOSE / MODIFY_SL commands in-flight so transient timeout/connection errors can auto-retry
+    for (const [id, info] of mt5InFlightCmds.entries()) {
+      if (now - info.sentAt > 5 * 60 * 1000) mt5InFlightCmds.delete(id);
+    }
+    for (const c of mt5Queue) {
+      if (c.action === "CLOSE" || c.action === "MODIFY_SL") {
+        const prev = mt5InFlightCmds.get(c.id);
+        mt5InFlightCmds.set(c.id, { cmd: c, retries: prev ? prev.retries : 0, sentAt: now });
+      }
+    }
     // Clear queue once delivered (EA will ack result)
     mt5Queue = [];
 
@@ -885,6 +897,25 @@ http.createServer(async (req, res) => {
     };
     addMt5Log(entry);
     console.log(`[MT5 ACK] ${entry.status} ${entry.action} ${entry.symbol} | Lot=${entry.lot} | ${entry.msg}`);
+
+    const tracked = entry.id ? mt5InFlightCmds.get(entry.id) : null;
+    const isTransientErr =
+      entry.status === "ERROR" &&
+      (entry.action === "CLOSE" || entry.action === "MODIFY_SL") &&
+      /timeout|no connection|requote|busy|off quotes/i.test(entry.msg);
+
+    if (tracked && isTransientErr && tracked.retries < MT5_MAX_RETRIES) {
+      tracked.retries += 1;
+      tracked.cmd.createdAt = Date.now();
+      mt5Queue.push(tracked.cmd);
+      if (mt5Queue.length > 30) mt5Queue.shift();
+      console.log(
+        `[MT5 RETRY] ${tracked.cmd.action} ${tracked.cmd.symbol} (${tracked.retries}/${MT5_MAX_RETRIES}) after: ${entry.msg}`
+      );
+    } else if (entry.id) {
+      mt5InFlightCmds.delete(entry.id);
+    }
+
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
     return res.end("OK");
   }
