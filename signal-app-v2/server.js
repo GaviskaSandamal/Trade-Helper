@@ -696,6 +696,13 @@ http.createServer(async (req, res) => {
       if (!mt5Online) return sendJson(res, 200, { ok: true, skipped: "MT5 EA not connected" });
       const feedSource = String(body.feedSource || "").toUpperCase();
       if (feedSource !== "XM_MT5") return sendJson(res, 200, { ok: true, skipped: "Binance fallback signal blocked from XM auto-trade" });
+      const evTime = Number(body.eventTime) || 0;
+      const latestBarTime = Number(body.latestBarTime) || 0;
+      const tfStr = String(body.tf || mt5WantedTfs.tf || "5m");
+      const tfSec = tfStr === "5m" ? 300 : tfStr === "15m" ? 900 : tfStr === "4h" ? 14400 : 3600;
+      if (evTime > 0 && latestBarTime > 0 && latestBarTime - evTime > tfSec * 2) {
+        return sendJson(res, 200, { ok: true, skipped: "Historical backtest event blocked from XM auto-trade" });
+      }
       const id = String(body.id || `cmd-${Date.now()}`).replace(/[|\r\n]/g, "_");
       const action = String(body.action || "").toUpperCase();
       const symbol = String(body.symbol || "").toUpperCase();

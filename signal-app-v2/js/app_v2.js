@@ -102,6 +102,9 @@ async function sendMt5CommandForEvent(ev) {
         tp: 0,
         riskUsd: mt5Config.maxRiskUsd || config.maxLossUsd || 6.0,
         feedSource,
+        eventTime: ev.time || 0,
+        latestBarTime: lastData?.[ev.symbol]?.candles?.slice(-1)[0]?.time || 0,
+        tf: config.tf,
       }),
     });
   } catch (_) {}
@@ -309,6 +312,7 @@ let lastData = {};
 let resultsBySym = {};
 let knownEventIds = new Set();
 let historyInitialized = false;
+const initializedSymSources = new Map(); // sym -> last initialized feed source (prevents replay on Binance->MT5 switch)
 let deferredInstallPrompt = null;
 const syncedTradeSigs = new Map();
 let tradeSyncInFlight = false;
@@ -556,19 +560,39 @@ function recomputeAndRender(data, updatedSym) {
 
   if (!historyInitialized) {
     allEvents.forEach((ev) => knownEventIds.add(ev.id));
+    for (const sym of SCANNER_SYMBOLS) {
+      if (resultsBySym[sym]?.ready) initializedSymSources.set(sym, lastData?.[sym]?.source || "INIT");
+    }
     historyInitialized = true;
     renderActiveCoin(true);
   } else {
     if (!updatedSym || updatedSym === activeSymbol) renderActiveCoin(false);
-    for (const ev of allEvents) {
-      if (!knownEventIds.has(ev.id)) {
-        knownEventIds.add(ev.id);
-        alerts.notify(`${ev.type} • ${ev.symbol} (${config.tf})`, ev.msg, ev.type);
-        showToast(ev);
-        sendNtfyAlertForEvent(ev);
-        sendTelegramAlertForEvent(ev);
-        sendMt5CommandForEvent(ev);
+    // If any symbol just loaded for the first time OR switched feed source (e.g. Binance -> XM_MT5),
+    // silently mark its historical events as known so old backtest trades NEVER fire on MT5!
+    const newlySeededSyms = new Set();
+    for (const sym of SCANNER_SYMBOLS) {
+      if (!resultsBySym[sym]?.ready) continue;
+      const curSrc = lastData?.[sym]?.source || "INIT";
+      if (initializedSymSources.get(sym) !== curSrc) {
+        initializedSymSources.set(sym, curSrc);
+        newlySeededSyms.add(sym);
       }
+    }
+    const tfSec = config.tf === "5m" ? 300 : config.tf === "15m" ? 900 : config.tf === "4h" ? 14400 : 3600;
+    for (const ev of allEvents) {
+      if (knownEventIds.has(ev.id)) continue;
+      knownEventIds.add(ev.id);
+      if (newlySeededSyms.has(ev.symbol)) continue;
+      const symCandles = lastData?.[ev.symbol]?.candles;
+      const latestBarTime = symCandles?.length ? symCandles[symCandles.length - 1].time : 0;
+      const isFreshLiveBar = latestBarTime > 0 && ev.time > 0 && (latestBarTime - ev.time) <= tfSec * 2;
+      if (!isFreshLiveBar) continue;
+
+      alerts.notify(`${ev.type} • ${ev.symbol} (${config.tf})`, ev.msg, ev.type);
+      showToast(ev);
+      sendNtfyAlertForEvent(ev);
+      sendTelegramAlertForEvent(ev);
+      sendMt5CommandForEvent(ev);
     }
   }
 
@@ -875,6 +899,7 @@ function startFeed() {
   if (feed) feed.stop();
   historyInitialized = false;
   knownEventIds.clear();
+  initializedSymSources.clear();
   resultsBySym = {};
   feed = new MultiCoinBinanceFeed({
     symbols: SCANNER_SYMBOLS,
