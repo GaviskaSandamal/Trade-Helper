@@ -59,7 +59,7 @@ function parseCsvCandles(text) {
   return out;
 }
 
-const MT5_MAX_CANDLES = 2500;
+const MT5_MAX_CANDLES = 5000;
 
 function upsertCandleSeries(existing, incoming, maxBars = MT5_MAX_CANDLES) {
   const map = new Map();
