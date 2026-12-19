@@ -4,8 +4,8 @@
 // 100% SL-Only Trailing Exit ($6.00 Max Loss, Zero TP Needed)
 // ============================================================================
 
-// Paused: "GOLD", "US500"
-export const SCANNER_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
+// Paused: "BNBUSDT", "GOLD", "US500"
+export const SCANNER_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"];
 export const MT5_FEED_SYMBOLS = [];
 
 // Standard XM CFD Contract Sizes (units/tokens per 1.00 XM Lot)

@@ -22,11 +22,11 @@ const DEFAULT_MT5_CONFIG = {
   tradeBe: true,
   tradeTrail: true,
   tradeClose: true,
-  // Paused: "GOLD", "US500"
-  allowedSymbols: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"],
+  // Paused: "BNBUSDT", "GOLD", "US500"
+  allowedSymbols: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"],
 };
 
-const MT5_FEED_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
+const MT5_FEED_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"];
 let mt5SyncCursor = 0;
 const YAHOO_FALLBACK_MAP = {
   GOLD: "GC=F",
