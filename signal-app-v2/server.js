@@ -59,7 +59,9 @@ function parseCsvCandles(text) {
   return out;
 }
 
-function upsertCandleSeries(existing, incoming, maxBars = 800) {
+const MT5_MAX_CANDLES = 2500;
+
+function upsertCandleSeries(existing, incoming, maxBars = MT5_MAX_CANDLES) {
   const map = new Map();
   for (const c of existing || []) map.set(c.time, c);
   for (const c of incoming || []) map.set(c.time, c);
@@ -150,7 +152,7 @@ function fetchYahooCandles(appSym, tf) {
               });
             }
             if (spec.aggSec > 0) candles = aggregateCandles(candles, spec.aggSec);
-            if (candles.length > 800) candles = candles.slice(-800);
+            if (candles.length > MT5_MAX_CANDLES) candles = candles.slice(-MT5_MAX_CANDLES);
             if (candles.length > 0) candles[candles.length - 1].isClosed = false;
             yahooCache[cacheKey] = { candles, fetchedAt: Date.now() };
             done(candles);
@@ -822,7 +824,7 @@ http.createServer(async (req, res) => {
       if (!incoming.length) return sendJson(res, 200, { ok: true, count: 0 });
       const key = `${sym}|${tf}`;
       const prev = mt5CandleStore[key]?.candles || [];
-      const candles = mode === "delta" && prev.length ? upsertCandleSeries(prev, incoming, 800) : incoming.slice(-800);
+      const candles = mode === "delta" && prev.length ? upsertCandleSeries(prev, incoming, MT5_MAX_CANDLES) : incoming.slice(-MT5_MAX_CANDLES);
       mt5CandleStore[key] = { candles, updatedAt: Date.now(), xmSymbol: xmSym };
       if (mode === "full") {
         console.log(`[MT5 CANDLES] Synced ${candles.length} bars for ${sym} (${xmSym}) ${tf}`);

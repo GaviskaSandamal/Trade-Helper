@@ -140,7 +140,7 @@ void PushMt5Candles(string appSym, string tfStr, string mode) {
    }
 
    ENUM_TIMEFRAMES tf = ParseTimeframe(tfStr);
-   int count = (mode == "delta") ? 6 : 800;
+   int count = (mode == "delta") ? 6 : 2500;
    MqlRates rates[];
    ArraySetAsSeries(rates, false);
    int copied = CopyRates(xmSym, tf, 0, count, rates);
