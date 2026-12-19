@@ -17,16 +17,16 @@ const MT5_LOG_FILE = path.join(LOGS_DIR, "mt5_exec_log.json");
 const DEFAULT_MT5_CONFIG = {
   enabled: false,
   maxRiskUsd: 6.0,
-  maxSpreadPctOfSl: 15, // Skip trade if live XM spread > 15% of SL distance
+  maxSpreadPctOfSl: 20, // Skip trade if live XM spread > 20% of SL distance
   tradeEntry: true,
   tradeBe: true,
   tradeTrail: true,
   tradeClose: true,
-  // Paused: "SOLUSDT", "GOLD", "US500"
-  allowedSymbols: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"],
+  // Paused: "GOLD", "US500"
+  allowedSymbols: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"],
 };
 
-const MT5_FEED_SYMBOLS = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
+const MT5_FEED_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
 let mt5SyncCursor = 0;
 const YAHOO_FALLBACK_MAP = {
   GOLD: "GC=F",
