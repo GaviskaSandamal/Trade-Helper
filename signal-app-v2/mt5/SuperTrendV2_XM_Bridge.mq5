@@ -140,7 +140,7 @@ void PushMt5Candles(string appSym, string tfStr, string mode) {
    }
 
    ENUM_TIMEFRAMES tf = ParseTimeframe(tfStr);
-   int count = (mode == "delta") ? 6 : 800;
+   int count = (mode == "delta") ? 6 : 2500;
    MqlRates rates[];
    ArraySetAsSeries(rates, false);
    int copied = CopyRates(xmSym, tf, 0, count, rates);
@@ -151,13 +151,14 @@ void PushMt5Candles(string appSym, string tfStr, string mode) {
 
    int digits = (int)SymbolInfoInteger(xmSym, SYMBOL_DIGITS);
    string csv = "";
+   StringReserve(csv, copied * 64);
    for(int i = 0; i < copied; i++) {
-      csv += IntegerToString((long)rates[i].time) + ","
-          +  DoubleToString(rates[i].open, digits) + ","
-          +  DoubleToString(rates[i].high, digits) + ","
-          +  DoubleToString(rates[i].low, digits) + ","
-          +  DoubleToString(rates[i].close, digits) + ","
-          +  IntegerToString((long)rates[i].tick_volume) + "\n";
+      StringAdd(csv, IntegerToString((long)rates[i].time) + ","
+                  +  DoubleToString(rates[i].open, digits) + ","
+                  +  DoubleToString(rates[i].high, digits) + ","
+                  +  DoubleToString(rates[i].low, digits) + ","
+                  +  DoubleToString(rates[i].close, digits) + ","
+                  +  IntegerToString((long)rates[i].tick_volume) + "\n");
    }
 
    char post[], result[];
@@ -167,9 +168,12 @@ void PushMt5Candles(string appSym, string tfStr, string mode) {
               + "&tf=" + UrlEncode(tfStr)
               + "&xmSym=" + UrlEncode(xmSym)
               + "&mode=" + UrlEncode(mode);
-   int code = WebRequest("POST", url, "Content-Type: text/plain; charset=utf-8\r\n", 4000, post, result, resHeaders);
+   int timeoutMs = (mode == "full") ? 10000 : 4000;
+   int code = WebRequest("POST", url, "Content-Type: text/plain; charset=utf-8\r\n", timeoutMs, post, result, resHeaders);
    if(code == 200 && mode == "full") {
       Print("[V2-MT5] Pushed ", copied, " bars for ", appSym, " (", xmSym, ") ", tfStr);
+   } else if(code != 200) {
+      Print("[V2-MT5] SYNC push failed for ", appSym, " (", xmSym, " ", tfStr, ") http=", code, " err=", GetLastError());
    }
 }
 
