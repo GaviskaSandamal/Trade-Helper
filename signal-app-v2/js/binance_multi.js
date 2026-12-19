@@ -22,6 +22,8 @@ function parseRestKline(k, nowMs) {
 export class MultiCoinBinanceFeed {
   constructor({ symbols, tf = "5m", htfTf = "15m", refreshSec = 10, onUpdate, onStatus }) {
     this.symbols = symbols.map((s) => s.toUpperCase());
+    this.binanceSymbols = this.symbols.filter((s) => s.endsWith("USDT"));
+    this.mt5Symbols = this.symbols.filter((s) => !s.endsWith("USDT"));
     this.tf = tf;
     this.htfTf = htfTf;
     this.refreshSec = refreshSec;
@@ -29,7 +31,7 @@ export class MultiCoinBinanceFeed {
     this.onStatus = onStatus;
 
     this.data = {};
-    for (const s of this.symbols) this.data[s] = { candles: [], htfCandles: [] };
+    for (const s of this.symbols) this.data[s] = { candles: [], htfCandles: [], source: "" };
 
     this.ws = null;
     this.endpointIdx = 0;
@@ -68,9 +70,47 @@ export class MultiCoinBinanceFeed {
 
   async _fetchAllRest(ep) {
     const nowMs = Date.now();
-    // Fetch 2 coins at a time to avoid connection spikes on mobile / Binance rate limits
-    for (let i = 0; i < this.symbols.length; i += 2) {
-      const batch = this.symbols.slice(i, i + 2);
+    const needBinance = [];
+
+    // 1. Try XM MT5 live candles first for ALL symbols (exact XM prices & SL)
+    await Promise.all(
+      this.symbols.map(async (sym) => {
+        try {
+          const res = await fetch(
+            `./api/mt5/candles?symbol=${encodeURIComponent(sym)}&tf=${encodeURIComponent(this.tf)}&htf=${encodeURIComponent(this.htfTf)}`,
+            { cache: "no-store" }
+          );
+          if (res.ok) {
+            const json = await res.json();
+            if (json.ok && json.source === "XM_MT5" && Array.isArray(json.candles) && json.candles.length >= 20) {
+              this.data[sym] = {
+                candles: json.candles,
+                htfCandles: Array.isArray(json.htfCandles) ? json.htfCandles : [],
+                source: "XM_MT5",
+                xmSymbol: json.xmSymbol || sym,
+              };
+              return;
+            }
+            if (!sym.endsWith("USDT") && json.ok && Array.isArray(json.candles) && json.candles.length) {
+              this.data[sym] = {
+                candles: json.candles,
+                htfCandles: Array.isArray(json.htfCandles) ? json.htfCandles : [],
+                source: json.source || "YAHOO_PREVIEW",
+                xmSymbol: json.xmSymbol || sym,
+              };
+              return;
+            }
+          }
+        } catch (err) {
+          console.warn(`MT5 candle fetch failed for ${sym}:`, err);
+        }
+        if (sym.endsWith("USDT")) needBinance.push(sym);
+      })
+    );
+
+    // 2. Automatic Binance fallback for any crypto coin where XM MT5 candles are offline/not yet synced
+    for (let i = 0; i < needBinance.length; i += 2) {
+      const batch = needBinance.slice(i, i + 2);
       await Promise.all(
         batch.map(async (sym) => {
           const [mRes, hRes] = await Promise.all([
@@ -82,6 +122,7 @@ export class MultiCoinBinanceFeed {
           this.data[sym] = {
             candles: mRaw.map((k) => parseRestKline(k, nowMs)),
             htfCandles: hRaw.map((k) => parseRestKline(k, nowMs)),
+            source: ep.name,
           };
         })
       );
@@ -89,12 +130,12 @@ export class MultiCoinBinanceFeed {
   }
 
   connectWS() {
-    if (this.stopped) return;
+    if (this.stopped || !this.binanceSymbols.length) return;
     if (this.ws) {
       try { this.ws.close(); } catch (_) {}
     }
     const ep = ENDPOINTS[this.endpointIdx];
-    const streams = this.symbols
+    const streams = this.binanceSymbols
       .flatMap((s) => {
         const low = s.toLowerCase();
         return [`${low}@kline_${this.tf}`, `${low}@kline_${this.htfTf}`];
@@ -102,14 +143,14 @@ export class MultiCoinBinanceFeed {
       .join("/");
 
     this.ws = new WebSocket(`${ep.ws}?streams=${streams}`);
-    this.ws.onopen = () => this.onStatus("LIVE", `${ep.name} • ${this.symbols.length} Coins Live WS`);
+    this.ws.onopen = () => this.onStatus("LIVE", `${ep.name} + XM MT5 • ${this.symbols.length} Assets Live`);
     this.ws.onmessage = (evt) => {
       try {
         const payload = JSON.parse(evt.data);
         const k = payload?.data?.k;
         if (!k) return;
         const sym = String(k.s).toUpperCase();
-        if (!this.data[sym]) return;
+        if (!this.data[sym] || this.data[sym].source === "XM_MT5") return;
 
         const candle = {
           time: Math.floor(Number(k.t) / 1000),

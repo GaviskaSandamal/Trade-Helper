@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#070b14" />
-  <title>SuperTrend Pro v2 — KivancOzbilgic 6-Coin Scanner</title>
+  <title>SuperTrend Pro v2 — 8-Asset Scanner (Crypto + GOLD + US500)</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="apple-touch-icon" href="./icon.svg" />
@@ -20,7 +20,7 @@
       <img src="./icon.svg" alt="ST v2" class="brand-icon" />
       <div>
         <div class="brand-title">SuperTrend Pro <span class="v2-pill">v2</span></div>
-        <div class="ws-status"><span id="wsDot" class="dot dot-wait"></span><span id="wsText">Connecting 6 coins...</span></div>
+        <div class="ws-status"><span id="wsDot" class="dot dot-wait"></span><span id="wsText">Connecting 8 assets...</span></div>
       </div>
     </div>
 
@@ -56,6 +56,7 @@
       <button id="btnSound" class="btn">🔊 Sound</button>
       <button id="btnNotify" class="btn">🔔 Alerts</button>
       <button id="btnReport" class="btn">📊 Report</button>
+      <button id="btnMt5Status" class="btn" title="XM MT5 Auto-Trade Bridge">🤖 MT5: OFF</button>
       <button id="btnSettings" class="btn">⚙ Settings</button>
       <button id="btnInstall" class="btn btn-primary" style="display:none;">📲 Install</button>
     </div>
@@ -67,7 +68,7 @@
   <!-- Combined Portfolio Performance Strip -->
   <section class="stats-strip">
     <div class="stat-box">
-      <span class="stat-lbl">6-Coin Win Rate</span>
+      <span class="stat-lbl">8-Asset Win Rate</span>
       <span id="statWinRate" class="stat-val">-</span>
       <span id="statTrades" class="stat-sub">0W / 0L</span>
     </div>
@@ -141,11 +142,29 @@
 
         <div id="openTradesWrap" class="open-trades-wrap" style="display:none;">
           <div class="open-trades-head">
-            <span>All Open Trades (6 Coins)</span>
+            <span>All Open Trades (8 Assets)</span>
             <strong id="openTradesTotal">$0.00</strong>
           </div>
           <div id="openTradesList" class="open-trades-list"></div>
         </div>
+      </div>
+
+      <!-- BUY Setup Confirmations (HL Open Pro style) -->
+      <div class="card card-buy">
+        <div class="card-head">
+          <span class="card-title">BUY Setup Confirmations</span>
+          <span id="buyConfStatus" class="card-status">0/0</span>
+        </div>
+        <div id="buyChecklist" class="checklist"></div>
+      </div>
+
+      <!-- SELL Setup Confirmations (HL Open Pro style) -->
+      <div class="card card-sell">
+        <div class="card-head">
+          <span class="card-title">SELL Setup Confirmations</span>
+          <span id="sellConfStatus" class="card-status">0/0</span>
+        </div>
+        <div id="sellChecklist" class="checklist"></div>
       </div>
 
       <!-- Selected Coin SuperTrend Status Card -->
@@ -172,11 +191,11 @@
       <!-- Unified 6-Coin Signal Feed -->
       <div class="card feed-card" style="max-height: 520px;">
         <div class="card-head">
-          <span class="card-title">All-6-Coins Live Signal Feed</span>
+          <span class="card-title">All-8-Assets Live Signal Feed</span>
           <span class="card-status">Tap to View</span>
         </div>
         <div id="signalFeed" class="signal-feed">
-          <div class="empty-feed">Loading 6 coins...</div>
+          <div class="empty-feed">Loading 8 assets...</div>
         </div>
       </div>
     </aside>
@@ -205,6 +224,7 @@
           <div class="cfg-grid">
             <label>Sizing Mode
               <select id="cfg_sizingMode" class="cfg-select">
+                <option value="risk">Auto Risk ($/Trade → XM Lots)</option>
                 <option value="lots">Per-Coin XM Lots</option>
                 <option value="usd">Fixed USD ($)</option>
               </select>
@@ -214,6 +234,8 @@
             <label><input type="checkbox" id="cfg_useBe" /> Auto Move SL to BE+</label>
             <label>BE+ Trigger (R) <input type="number" id="cfg_beTriggerR" step="0.1" min="0.5" /></label>
             <label>BE+ Lock Offset (R) <input type="number" id="cfg_beLockR" step="0.05" min="0" /></label>
+            <label><input type="checkbox" id="cfg_useXmSpreadGuard" /> XM Real Spread Guard</label>
+            <label>Max Spread (% of SL) <input type="number" id="cfg_maxSpreadPctOfSl" step="1" min="5" max="80" /></label>
           </div>
         </div>
         <div class="cfg-section">
@@ -234,7 +256,22 @@
             <label>BNBUSD Lot <small>(1 lot=1)</small> <input type="number" id="cfg_lot_BNBUSDT" step="0.01" min="0" /></label>
             <label>XRPUSD Lot <small>(1 lot=1000)</small> <input type="number" id="cfg_lot_XRPUSDT" step="0.01" min="0" /></label>
             <label>DOGEUSD Lot <small>(1 lot=10000)</small> <input type="number" id="cfg_lot_DOGEUSDT" step="0.01" min="0" /></label>
+            <label>GOLD Lot <small>(1 lot=100oz)</small> <input type="number" id="cfg_lot_GOLD" step="0.01" min="0" /></label>
+            <label>US500 Lot <small>(1 lot=1)</small> <input type="number" id="cfg_lot_US500" step="0.01" min="0" /></label>
           </div>
+        </div>
+        <div class="cfg-section" id="cfg_mt5Section">
+          <h4>XM MT5 Demo Auto-Trade Bridge (Live Spread Protection)</h4>
+          <div class="cfg-grid" style="margin-bottom:8px;">
+            <label><input type="checkbox" id="cfg_mt5Enabled" /> Enable XM MT5 Auto-Trade</label>
+            <label>Max Risk / Trade ($) <input type="number" id="cfg_mt5Risk" step="0.5" min="0.5" /></label>
+            <label>Max Spread Guard (% SL) <input type="number" id="cfg_mt5MaxSpread" step="1" min="5" max="80" /></label>
+            <label><input type="checkbox" id="cfg_mt5Entry" /> Auto Open (BUY / SELL)</label>
+            <label><input type="checkbox" id="cfg_mt5Be" /> Auto Move SL → BE+</label>
+            <label><input type="checkbox" id="cfg_mt5Trail" /> Auto Trail SL</label>
+            <label><input type="checkbox" id="cfg_mt5Close" /> Auto Close on Flip</label>
+          </div>
+          <div id="mt5ConnInfo" style="font-size:0.74rem; color:#94a3b8;">MT5 Bridge: Waiting for SuperTrendV2_XM_Bridge EA on MT5...</div>
         </div>
         <div class="cfg-section">
           <h4>ntfy.sh Phone Push Alerts (Recommended • Free Android/iOS)</h4>
@@ -285,7 +322,7 @@
       <div class="modal-head">
         <div>
           <h3>Full Trade History &amp; Performance Report</h3>
-          <div id="reportMeta" class="report-meta">SuperTrend Pro v2 • 6 Coins</div>
+          <div id="reportMeta" class="report-meta">SuperTrend Pro v2 • 8 Assets</div>
         </div>
         <button id="btnCloseReport" class="btn-icon">✕</button>
       </div>
@@ -293,13 +330,15 @@
       <div class="report-toolbar">
         <div class="report-filters">
           <select id="repCoinFilter" class="ctrl-select" aria-label="Filter Coin">
-            <option value="ALL">All 6 Coins</option>
+            <option value="ALL">All 8 Assets</option>
             <option value="BTCUSDT">BTCUSDT</option>
             <option value="ETHUSDT">ETHUSDT</option>
             <option value="SOLUSDT">SOLUSDT</option>
             <option value="BNBUSDT">BNBUSDT</option>
             <option value="XRPUSDT">XRPUSDT</option>
             <option value="DOGEUSDT">DOGEUSDT</option>
+            <option value="GOLD">GOLD (XAUUSD)</option>
+            <option value="US500">US500 (S&amp;P 500)</option>
           </select>
           <select id="repDirFilter" class="ctrl-select" aria-label="Filter Direction">
             <option value="ALL">All Sides</option>
@@ -377,6 +416,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app_v2.js"></script>
+  <script type="module" src="./js/app_v2.js?v=19"></script>
 </body>
 </html>

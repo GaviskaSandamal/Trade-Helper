@@ -4,9 +4,10 @@
 // 100% SL-Only Trailing Exit ($6.00 Max Loss, Zero TP Needed)
 // ============================================================================
 
-export const SCANNER_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
+export const SCANNER_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "GOLD", "US500"];
+export const MT5_FEED_SYMBOLS = ["GOLD", "US500"];
 
-// Standard XM Crypto CFD Contract Sizes (units/tokens per 1.00 XM Lot)
+// Standard XM CFD Contract Sizes (units/tokens per 1.00 XM Lot)
 export const DEFAULT_XM_CONTRACT_SIZES = {
   BTCUSDT: 1,
   ETHUSDT: 1,
@@ -14,6 +15,20 @@ export const DEFAULT_XM_CONTRACT_SIZES = {
   BNBUSDT: 1,
   XRPUSDT: 1000,
   DOGEUSDT: 10000,
+  GOLD: 100,
+  US500: 1,
+};
+
+// Typical XM Standard Account CFD Spread (%) — used for XM Spread Guard & true risk sizing
+export const DEFAULT_XM_SPREAD_PCT = {
+  BTCUSDT: 0.06,
+  ETHUSDT: 0.12,
+  SOLUSDT: 0.65,
+  BNBUSDT: 0.25,
+  XRPUSDT: 0.60,
+  DOGEUSDT: 1.20,
+  GOLD: 0.015,
+  US500: 0.015,
 };
 
 // Default Position Size in XM Lots (actual units = XM Lot * Contract Size)
@@ -24,6 +39,8 @@ export const DEFAULT_COIN_LOTS = {
   BNBUSDT: 0.3,
   XRPUSDT: 0.1,
   DOGEUSDT: 0.1,
+  GOLD: 0.01,
+  US500: 0.1,
 };
 
 export const DEFAULT_CONFIG_V2 = {
@@ -32,22 +49,25 @@ export const DEFAULT_CONFIG_V2 = {
   htfTf: "4h",
   strategyMode: "supertrend", // "supertrend" | "liquidity" | "both"
   stPeriod: 10,
-  stMult: 3.0,
+  stMult: 3.5,
   useEma200: true,
   emaLen: 200,
-  useHtfSt: false, // Best OFF on 1h (EMA 200 alone = 57.1% WR, 12.49 PF); ON recommended for 5m/15m
+  useHtfSt: false, // Best OFF on 1h; ON recommended for 5m/15m
   useBe: true,
-  beTriggerR: 1.0,
-  beLockR: 0.15,
+  beTriggerR: 1.5,
+  beLockR: 0.2,
   liqPivotLen: 5,
   liqMinWickRatio: 0.35,
   liqSlBufferPct: 0.1,
   liqTpR: 2.0,
   liqMaxLevels: 4,
-  sizingMode: "lots", // "lots" (per-coin XM lots) | "usd" (fixed USD notional)
-  sizingVersion: 2,
+  sizingMode: "risk", // "risk" (auto XM lots for target $ risk) | "lots" (per-coin XM lots) | "usd" (fixed USD notional)
+  sizingVersion: 3,
   coinLots: { ...DEFAULT_COIN_LOTS },
   xmContractSizes: { ...DEFAULT_XM_CONTRACT_SIZES },
+  xmSpreadPct: { ...DEFAULT_XM_SPREAD_PCT },
+  useXmSpreadGuard: true,
+  maxSpreadPctOfSl: 20, // Skip trade if XM spread > 20% of SL distance
   positionSizeUsd: 200,
   maxLossUsd: 6.0,
   feePct: 0.08,
@@ -71,6 +91,92 @@ function calcEMA(vals, len) {
   for (let i = 0; i < len; i++) s += vals[i];
   out[len - 1] = s / len;
   for (let i = len; i < vals.length; i++) out[i] = vals[i] * k + out[i - 1] * (1 - k);
+  return out;
+}
+
+function calcSMA(vals, len) {
+  const out = new Array(vals.length).fill(null);
+  let s = 0;
+  for (let i = 0; i < vals.length; i++) {
+    s += vals[i];
+    if (i >= len) s -= vals[i - len];
+    if (i >= len - 1) out[i] = s / len;
+  }
+  return out;
+}
+
+function calcRSI(closes, len = 14) {
+  const gains = closes.map((c, i) => (i === 0 ? 0 : Math.max(0, c - closes[i - 1])));
+  const losses = closes.map((c, i) => (i === 0 ? 0 : Math.max(0, closes[i - 1] - c)));
+  const avgG = calcRMA(gains, len);
+  const avgL = calcRMA(losses, len);
+  return closes.map((_, i) => {
+    if (avgG[i] === null || avgL[i] === null) return null;
+    if (avgL[i] === 0) return 100;
+    return 100 - 100 / (1 + avgG[i] / avgL[i]);
+  });
+}
+
+function calcADX(candles, len = 14) {
+  const n = candles.length;
+  const tr = new Array(n).fill(0);
+  const pdm = new Array(n).fill(0);
+  const mdm = new Array(n).fill(0);
+  for (let i = 1; i < n; i++) {
+    const c = candles[i], p = candles[i - 1];
+    tr[i] = Math.max(c.high - c.low, Math.abs(c.high - p.close), Math.abs(c.low - p.close));
+    const up = c.high - p.high;
+    const dn = p.low - c.low;
+    pdm[i] = up > dn && up > 0 ? up : 0;
+    mdm[i] = dn > up && dn > 0 ? dn : 0;
+  }
+  const atr = calcRMA(tr, len);
+  const pSmooth = calcRMA(pdm, len);
+  const mSmooth = calcRMA(mdm, len);
+  const pdi = new Array(n).fill(null);
+  const mdi = new Array(n).fill(null);
+  const dx = new Array(n).fill(0);
+  for (let i = 0; i < n; i++) {
+    if (!atr[i]) continue;
+    pdi[i] = (100 * pSmooth[i]) / atr[i];
+    mdi[i] = (100 * mSmooth[i]) / atr[i];
+    const sum = pdi[i] + mdi[i];
+    dx[i] = sum > 0 ? (100 * Math.abs(pdi[i] - mdi[i])) / sum : 0;
+  }
+  const adx = calcRMA(dx, len);
+  return { adx, pdi, mdi };
+}
+
+function calcMACD(closes) {
+  const e12 = calcEMA(closes, 12);
+  const e26 = calcEMA(closes, 26);
+  const macd = closes.map((_, i) => (e12[i] !== null && e26[i] !== null ? e12[i] - e26[i] : null));
+  const validStart = macd.findIndex((v) => v !== null);
+  const signal = new Array(closes.length).fill(null);
+  if (validStart >= 0) {
+    const sigPart = calcEMA(macd.slice(validStart), 9);
+    for (let i = 0; i < sigPart.length; i++) signal[validStart + i] = sigPart[i];
+  }
+  const hist = closes.map((_, i) => (macd[i] !== null && signal[i] !== null ? macd[i] - signal[i] : null));
+  return { macd, signal, hist };
+}
+
+function calcRollingVWAP(candles, len = 24) {
+  const out = new Array(candles.length).fill(null);
+  let pvSum = 0, vSum = 0;
+  for (let i = 0; i < candles.length; i++) {
+    const tp = (candles[i].high + candles[i].low + candles[i].close) / 3;
+    const vol = candles[i].volume || 0;
+    pvSum += tp * vol;
+    vSum += vol;
+    if (i >= len) {
+      const oldTp = (candles[i - len].high + candles[i - len].low + candles[i - len].close) / 3;
+      const oldVol = candles[i - len].volume || 0;
+      pvSum -= oldTp * oldVol;
+      vSum -= oldVol;
+    }
+    if (i >= len - 1 && vSum > 0) out[i] = pvSum / vSum;
+  }
   return out;
 }
 
@@ -120,12 +226,28 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
     ...cfgInput,
     coinLots: { ...DEFAULT_COIN_LOTS, ...(cfgInput.coinLots || {}) },
     xmContractSizes: { ...DEFAULT_XM_CONTRACT_SIZES, ...(cfgInput.xmContractSizes || {}) },
+    xmSpreadPct: { ...DEFAULT_XM_SPREAD_PCT, ...(cfgInput.xmSpreadPct || {}) },
   };
   const contractSize = (() => {
     const cs = Number(cfg.xmContractSizes[cfg.symbol]);
     return Number.isFinite(cs) && cs > 0 ? cs : (DEFAULT_XM_CONTRACT_SIZES[cfg.symbol] || 1);
   })();
-  const getOrderSizing = (entryPrice) => {
+  const coinSpreadPct = (() => {
+    if (!cfg.useXmSpreadGuard) return 0;
+    const sp = Number(cfg.xmSpreadPct[cfg.symbol]);
+    return Number.isFinite(sp) && sp >= 0 ? sp : (DEFAULT_XM_SPREAD_PCT[cfg.symbol] || 0.2);
+  })();
+  const effCostPct = cfg.useXmSpreadGuard ? Math.max(cfg.feePct, coinSpreadPct) : cfg.feePct;
+  const getOrderSizing = (entryPrice, slPrice = null) => {
+    if (cfg.sizingMode === "risk") {
+      if (!entryPrice || !slPrice || contractSize <= 0) return { qty: 0, lots: 0 };
+      const slDist = Math.abs(entryPrice - slPrice);
+      const unitRisk = slDist + (entryPrice + slPrice) * (effCostPct / 200);
+      if (unitRisk <= 0) return { qty: 0, lots: 0 };
+      const rawLots = (Number(cfg.maxLossUsd) || 0) / (unitRisk * contractSize);
+      const lots = Math.floor(rawLots * 100) / 100; // XM 0.01 lot step, strictly <= maxLossUsd incl. XM spread
+      return { qty: lots * contractSize, lots };
+    }
     if (cfg.sizingMode === "usd") {
       const qty = entryPrice > 0 ? (Number(cfg.positionSizeUsd) || 0) / entryPrice : 0;
       return { qty, lots: contractSize > 0 ? qty / contractSize : qty };
@@ -150,7 +272,15 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
 
   const st = calcSuperTrend(candles, cfg.stPeriod, cfg.stMult);
   const htfSt = htfCandles && htfCandles.length > cfg.stPeriod ? calcSuperTrend(htfCandles, cfg.stPeriod, cfg.stMult) : null;
-  const ema200 = calcEMA(candles.map((c) => c.close), cfg.emaLen);
+  const closes = candles.map((c) => c.close);
+  const ema200 = calcEMA(closes, cfg.emaLen);
+  const ema50 = calcEMA(closes, 50);
+  const ema21 = calcEMA(closes, 21);
+  const rsi = calcRSI(closes, cfg.rsiLen || 14);
+  const volSma = calcSMA(candles.map((c) => c.volume || 0), 20);
+  const adxData = calcADX(candles, 14);
+  const macdData = calcMACD(closes);
+  const vwap24 = calcRollingVWAP(candles, 24);
 
   const dp = candles[n - 1].close < 1 ? 5 : candles[n - 1].close < 20 ? 4 : 2;
   const fPx = (v) => Number(v).toFixed(dp);
@@ -199,7 +329,7 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
     const dirName = posDir === 1 ? "BUY" : "SELL";
     const srcTag = activeSource === "LIQ" ? "LIQ " : "";
     const gross = posDir === 1 ? (exitPrice - activeEntry) * activeQty : (activeEntry - exitPrice) * activeQty;
-    const fee = (activeEntry + exitPrice) * activeQty * (cfg.feePct / 200);
+    const fee = (activeEntry + exitPrice) * activeQty * (effCostPct / 200);
     const netPnl = gross - fee;
     const pctMove = ((posDir === 1 ? exitPrice - activeEntry : activeEntry - exitPrice) / activeEntry) * 100;
     const rMult = activeRiskUsd > 0 ? netPnl / activeRiskUsd : 0;
@@ -407,12 +537,21 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
     const tryEnter = (dir, source, candEntry, candSL, extraTag) => {
       const candSlDist = dir === 1 ? candEntry - candSL : candSL - candEntry;
       if (candSlDist <= 0) return false;
-      const { qty: candQty, lots: candLots } = getOrderSizing(candEntry);
+      // XM Real Spread Guard: skip if XM spread exceeds maxSpreadPctOfSl % of SL distance
+      if (cfg.useXmSpreadGuard && coinSpreadPct > 0) {
+        const slPct = (candSlDist / candEntry) * 100;
+        const spreadShare = slPct > 0 ? (coinSpreadPct / slPct) * 100 : 999;
+        if (spreadShare > (Number(cfg.maxSpreadPctOfSl) || 20)) {
+          skippedSignals++;
+          return false;
+        }
+      }
+      const { qty: candQty, lots: candLots } = getOrderSizing(candEntry, candSL);
       if (candQty <= 0) {
         skippedSignals++;
         return false;
       }
-      const candSlLoss = candSlDist * candQty + (candEntry + candSL) * candQty * (cfg.feePct / 200);
+      const candSlLoss = candSlDist * candQty + (candEntry + candSL) * candQty * (effCostPct / 200);
       if (candSlLoss > cfg.maxLossUsd) {
         skippedSignals++;
         return false;
@@ -550,6 +689,150 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
   const nearestBsl = aboveBsl[0]?.price ?? null;
   const nearestSsl = belowSsl[0]?.price ?? null;
 
+  // Live Entry Confirmation Checklist (HL Open Pro style)
+  const lastCandle = candles[lastIdx];
+  const calcCandRisk = (dir, slPx) => {
+    if (slPx === null || slPx === undefined) return { risk: null, lots: 0 };
+    const dist = dir === 1 ? lastPrice - slPx : slPx - lastPrice;
+    if (dist <= 0) return { risk: null, lots: 0 };
+    const { qty: liveQty, lots: liveLots } = getOrderSizing(lastPrice, slPx);
+    if (liveQty <= 0) return { risk: null, lots: 0 };
+    return {
+      risk: dist * liveQty + (lastPrice + slPx) * liveQty * (effCostPct / 200),
+      lots: liveLots,
+    };
+  };
+
+  const liveBuySl = allowST && st.up[lastIdx] !== null && st.up[lastIdx] < lastPrice
+    ? st.up[lastIdx]
+    : lastCandle.low * (1 - slBufFrac);
+  const liveSellSl = allowST && st.dn[lastIdx] !== null && st.dn[lastIdx] > lastPrice
+    ? st.dn[lastIdx]
+    : lastCandle.high * (1 + slBufFrac);
+
+  const liveBuyRes = calcCandRisk(1, liveBuySl);
+  const liveSellRes = calcCandRisk(-1, liveSellSl);
+  const liveBuyRisk = liveBuyRes.risk;
+  const liveSellRisk = liveSellRes.risk;
+
+  const lastBarRange = lastCandle.high - lastCandle.low;
+  const lastLowerWick = Math.min(lastCandle.open, lastCandle.close) - lastCandle.low;
+  const lastUpperWick = lastCandle.high - Math.max(lastCandle.open, lastCandle.close);
+  const recentBuySweep = Boolean(
+    lastSweepInfo && lastSweepInfo.type === "SSL_SWEEP" && lastCandle.time - lastSweepInfo.time <= (candles[lastIdx].time - candles[Math.max(0, lastIdx - 1)].time) * 2
+  );
+  const recentSellSweep = Boolean(
+    lastSweepInfo && lastSweepInfo.type === "BSL_SWEEP" && lastCandle.time - lastSweepInfo.time <= (candles[lastIdx].time - candles[Math.max(0, lastIdx - 1)].time) * 2
+  );
+
+  const buyChecks = [];
+  const sellChecks = [];
+
+  if (allowST) {
+    buyChecks.push({ label: "ST Uptrend", ok: lastTrend === 1 });
+    sellChecks.push({ label: "ST Downtrend", ok: lastTrend === -1 });
+  }
+  if (allowLiq) {
+    buyChecks.push({ label: "SSL Sweep", ok: recentBuySweep });
+    buyChecks.push({ label: `Wick ≥ ${Math.round(minWickRatio * 100)}%`, ok: lastBarRange > 0 && lastLowerWick / lastBarRange >= minWickRatio });
+    sellChecks.push({ label: "BSL Sweep", ok: recentSellSweep });
+    sellChecks.push({ label: `Wick ≥ ${Math.round(minWickRatio * 100)}%`, ok: lastBarRange > 0 && lastUpperWick / lastBarRange >= minWickRatio });
+  }
+  if (cfg.useEma200) {
+    buyChecks.push({ label: `EMA ${cfg.emaLen}`, ok: lastEma !== null && lastPrice > lastEma });
+    sellChecks.push({ label: `EMA ${cfg.emaLen}`, ok: lastEma !== null && lastPrice < lastEma });
+  }
+  // Always show HTF SuperTrend in visual strength checklist
+  buyChecks.push({ label: `HTF ${cfg.htfTf}`, ok: lastHtfTrend === 1 });
+  sellChecks.push({ label: `HTF ${cfg.htfTf}`, ok: lastHtfTrend === -1 });
+
+  // Visual-only strength indicators (do NOT block trades)
+  const lastEma21 = ema21[lastIdx];
+  const lastEma50 = ema50[lastIdx];
+  buyChecks.push({ label: "EMA 21/50", ok: lastEma21 !== null && lastEma50 !== null && lastEma21 > lastEma50 });
+  sellChecks.push({ label: "EMA 21/50", ok: lastEma21 !== null && lastEma50 !== null && lastEma21 < lastEma50 });
+
+  const lastAdx = adxData.adx[lastIdx];
+  const lastPdi = adxData.pdi[lastIdx];
+  const lastMdi = adxData.mdi[lastIdx];
+  const adxTxt = lastAdx !== null ? ` (${lastAdx.toFixed(0)})` : "";
+  buyChecks.push({ label: `ADX+DI${adxTxt}`, ok: lastAdx !== null && lastAdx >= 20 && lastPdi > lastMdi });
+  sellChecks.push({ label: `ADX+DI${adxTxt}`, ok: lastAdx !== null && lastAdx >= 20 && lastMdi > lastPdi });
+
+  const lastVwap = vwap24[lastIdx];
+  buyChecks.push({ label: "VWAP 24h", ok: lastVwap !== null && lastPrice > lastVwap });
+  sellChecks.push({ label: "VWAP 24h", ok: lastVwap !== null && lastPrice < lastVwap });
+
+  const lastMacdHist = macdData.hist[lastIdx];
+  buyChecks.push({ label: "MACD Mom", ok: lastMacdHist !== null && lastMacdHist > 0 });
+  sellChecks.push({ label: "MACD Mom", ok: lastMacdHist !== null && lastMacdHist < 0 });
+
+  const lastRsi = rsi[lastIdx];
+  const lastVolAvg = volSma[lastIdx];
+  const lastVolRatio = lastVolAvg && lastVolAvg > 0 ? (lastCandle.volume || 0) / lastVolAvg : 0;
+  const lastBodyPct = lastBarRange > 0 ? (Math.abs(lastCandle.close - lastCandle.open) / lastBarRange) * 100 : 0;
+  const rsiTxt = lastRsi !== null ? ` (${lastRsi.toFixed(0)})` : "";
+  buyChecks.push({ label: `RSI < 70${rsiTxt}`, ok: lastRsi !== null && lastRsi < 70 });
+  sellChecks.push({ label: `RSI > 30${rsiTxt}`, ok: lastRsi !== null && lastRsi > 30 });
+  const volOk = lastVolAvg !== null && lastVolAvg > 0 && lastVolRatio >= 1.0;
+  const volLbl = `Vol ≥ 1.0x (${lastVolRatio.toFixed(1)}x)`;
+  buyChecks.push({ label: volLbl, ok: volOk });
+  sellChecks.push({ label: volLbl, ok: volOk });
+  const bodyOk = lastBodyPct >= 40;
+  const bodyLbl = `Body ≥ 40% (${lastBodyPct.toFixed(0)}%)`;
+  buyChecks.push({ label: bodyLbl, ok: bodyOk });
+  sellChecks.push({ label: bodyLbl, ok: bodyOk });
+
+  // Liquidity Room (>= 1.5R to nearest opposite BSL/SSL, or open sky if none)
+  const buySlDist = liveBuySl !== null ? lastPrice - liveBuySl : 0;
+  const sellSlDist = liveSellSl !== null ? liveSellSl - lastPrice : 0;
+  const buyLiqR = nearestBsl !== null && buySlDist > 0 ? (nearestBsl - lastPrice) / buySlDist : null;
+  const sellLiqR = nearestSsl !== null && sellSlDist > 0 ? (lastPrice - nearestSsl) / sellSlDist : null;
+  buyChecks.push({
+    label: nearestBsl === null ? "Liq Room (Open)" : buyLiqR !== null ? `Liq Room (${buyLiqR.toFixed(1)}R)` : "Liq Room",
+    ok: nearestBsl === null || (buyLiqR !== null && buyLiqR >= 1.5),
+  });
+  sellChecks.push({
+    label: nearestSsl === null ? "Liq Room (Open)" : sellLiqR !== null ? `Liq Room (${sellLiqR.toFixed(1)}R)` : "Liq Room",
+    ok: nearestSsl === null || (sellLiqR !== null && sellLiqR >= 1.5),
+  });
+  const fmtRiskPill = (res) => {
+    if (res.risk === null) return `SL ≤ $${cfg.maxLossUsd}`;
+    const lotSuffix = cfg.sizingMode === "risk" && res.lots > 0 ? ` • ${Number(res.lots.toFixed(2))}L` : "";
+    return `SL ≤ $${cfg.maxLossUsd} ($${res.risk.toFixed(2)}${lotSuffix})`;
+  };
+  buyChecks.push({
+    label: fmtRiskPill(liveBuyRes),
+    ok: liveBuyRisk !== null && liveBuyRisk <= cfg.maxLossUsd,
+  });
+  sellChecks.push({
+    label: fmtRiskPill(liveSellRes),
+    ok: liveSellRisk !== null && liveSellRisk <= cfg.maxLossUsd,
+  });
+  if (cfg.useXmSpreadGuard) {
+    const maxSprd = Number(cfg.maxSpreadPctOfSl) || 20;
+    const buySlPct = buySlDist > 0 ? (buySlDist / lastPrice) * 100 : 0;
+    const sellSlPct = sellSlDist > 0 ? (sellSlDist / lastPrice) * 100 : 0;
+    const buySprdShare = buySlPct > 0 ? (coinSpreadPct / buySlPct) * 100 : 999;
+    const sellSprdShare = sellSlPct > 0 ? (coinSpreadPct / sellSlPct) * 100 : 999;
+    buyChecks.push({
+      label: `XM Sprd ${coinSpreadPct.toFixed(2)}% (${buySprdShare < 999 ? buySprdShare.toFixed(0) + "% SL" : "-"})`,
+      ok: buySprdShare <= maxSprd,
+    });
+    sellChecks.push({
+      label: `XM Sprd ${coinSpreadPct.toFixed(2)}% (${sellSprdShare < 999 ? sellSprdShare.toFixed(0) + "% SL" : "-"})`,
+      ok: sellSprdShare <= maxSprd,
+    });
+  }
+
+  const checks = {
+    buy: buyChecks,
+    sell: sellChecks,
+    buyScore: buyChecks.filter((x) => x.ok).length,
+    sellScore: sellChecks.filter((x) => x.ok).length,
+    total: buyChecks.length,
+  };
+
   return {
     ready: true,
     symbol: cfg.symbol,
@@ -586,6 +869,7 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
       nearestBsl,
       nearestSsl,
       lastSweepInfo,
+      checks,
     },
     stats: { totalTrades, wins, losses, winRate, profitFactor, netPnl, skippedSignals },
   };
