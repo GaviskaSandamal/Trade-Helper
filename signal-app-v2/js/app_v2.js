@@ -285,15 +285,15 @@ function loadConfig() {
         }
       }
     }
-    // Auto-migrate v2 -> v3 -> v4 (ST 3.0 + BE 1.0R + Pure ST)
+    // Auto-migrate v2 -> v3 -> v5 (BE 0.8R + Liq 1.2R + Pure ST)
     const upgradeV3 = (saved.sizingVersion || 1) < 3;
-    const upgradeV4 = (saved.sizingVersion || 1) < 4;
+    const upgradeV5 = (saved.sizingVersion || 1) < 5;
     return {
       ...DEFAULT_CONFIG_V2,
       ...saved,
       ...(upgradeV3 ? { sizingMode: "risk", stMult: 3.5, beTriggerR: 1.5, beLockR: 0.2 } : {}),
-      ...(upgradeV4 ? { stMult: 3.0, beTriggerR: 1.0, useEma200: false } : {}),
-      sizingVersion: 4,
+      ...(upgradeV5 ? { stMult: 3.5, beTriggerR: 0.8, liqTpR: 1.2, useEma200: false } : {}),
+      sizingVersion: 5,
       coinLots,
       xmContractSizes,
     };
