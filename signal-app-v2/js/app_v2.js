@@ -34,11 +34,36 @@ async function loadServerMt5Config() {
 }
 loadServerMt5Config();
 
+const xmExecFills = new Map(); // eventId -> { lot, entry, sl }
+
+function syncXmFillsFromLogs(logs) {
+  let changed = false;
+  for (const log of logs || []) {
+    if (!log || log.status !== "OK") continue;
+    if (log.action !== "OPEN_BUY" && log.action !== "OPEN_SELL") continue;
+    if (!log.id || !log.msg) continue;
+    const m = /@\s*([0-9.]+)\s+SL=([0-9.]+)/.exec(log.msg);
+    const lot = Number(log.lot);
+    const entry = m ? Number(m[1]) : 0;
+    const sl = m ? Number(m[2]) : 0;
+    if (!(lot > 0) || !(entry > 0)) continue;
+    const prev = xmExecFills.get(log.id);
+    if (!prev || prev.lot !== lot || prev.entry !== entry || prev.sl !== sl) {
+      xmExecFills.set(log.id, { lot, entry, sl });
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 async function pollMt5Status() {
   try {
     const res = await fetch("./api/mt5/status", { cache: "no-store" });
     if (!res.ok) return;
     const st = await res.json();
+    if (syncXmFillsFromLogs(st.logs) && lastData) {
+      recomputeAndRender(lastData, null);
+    }
     const btn = document.getElementById("btnMt5Status");
     const info = document.getElementById("mt5ConnInfo");
     if (btn) {
@@ -285,17 +310,19 @@ function loadConfig() {
         }
       }
     }
-    // Auto-migrate v2 -> v3 -> v6 -> v7 (Volume Confirmation on ST)
+    // Auto-migrate v2 -> v3 -> v6 -> v7 -> v8 (Session Filter 12-24 UTC)
     const upgradeV3 = (saved.sizingVersion || 1) < 3;
     const upgradeV6 = (saved.sizingVersion || 1) < 6;
     const upgradeV7 = (saved.sizingVersion || 1) < 7;
+    const upgradeV8 = (saved.sizingVersion || 1) < 8;
     return {
       ...DEFAULT_CONFIG_V2,
       ...saved,
       ...(upgradeV3 ? { sizingMode: "risk", stMult: 3.5, beTriggerR: 1.5, beLockR: 0.2 } : {}),
       ...(upgradeV6 ? { stMult: 3.0, beTriggerR: 1.0, liqTpR: 2.0, useEma200: false } : {}),
       ...(upgradeV7 ? { useVolConfirm: true, volMult: 1.5 } : {}),
-      sizingVersion: 7,
+      ...(upgradeV8 ? { useSessionFilter: true, sessionStartUtc: 12, sessionEndUtc: 24, useAdxFilter: false, adxMin: 20 } : {}),
+      sizingVersion: 8,
       coinLots,
       xmContractSizes,
     };
@@ -407,6 +434,54 @@ function showToast(ev) {
 // ============================================================================
 // Render All 6 Coins + Active Chart
 // ============================================================================
+function getEffectiveConfigForFeed(sym, feedSource) {
+  const isMt5 = feedSource === "XM_MT5";
+  if (isMt5) {
+    return {
+      ...config,
+      symbol: sym,
+      feePct: 0,
+      useXmSpreadGuard: config.useXmSpreadGuard !== false,
+      maxLossUsd: mt5Config.enabled && Number(mt5Config.maxRiskUsd) > 0 ? Number(mt5Config.maxRiskUsd) : config.maxLossUsd,
+      maxSpreadPctOfSl: mt5Config.enabled && Number(mt5Config.maxSpreadPctOfSl) > 0 ? Number(mt5Config.maxSpreadPctOfSl) : config.maxSpreadPctOfSl,
+    };
+  }
+  return {
+    ...config,
+    symbol: sym,
+    feePct: Number.isFinite(Number(config.feePct)) ? Number(config.feePct) : 0.08,
+    useXmSpreadGuard: false,
+  };
+}
+
+function applyXmFillToState(sym, r) {
+  const st = r?.state;
+  if (!st || st.posDir === 0 || !st.activeEntryTime) return;
+  const src = (st.activeSource || "ST").toLowerCase();
+  const dir = st.posDir === 1 ? "buy" : "sell";
+  const evId = `${src}-${dir}-${sym}-${st.activeEntryTime}`;
+  const fill = xmExecFills.get(evId);
+  if (!fill) return;
+  const cs = Number(config.xmContractSizes?.[sym]) || DEFAULT_XM_CONTRACT_SIZES[sym] || 1;
+  const qty = fill.lot * cs;
+  if (!(qty > 0)) return;
+  st.activeEntry = fill.entry;
+  st.activeLots = fill.lot;
+  st.activeQty = qty;
+  st.notionalUsd = fill.entry * qty;
+  if (!st.beHit && !st.slTrailed && fill.sl > 0) {
+    st.activeSL = fill.sl;
+  }
+  const diff = st.posDir === 1 ? r.lastPrice - fill.entry : fill.entry - r.lastPrice;
+  st.openPnl = diff * qty;
+  st.openPnlPct = fill.entry > 0 ? (diff / fill.entry) * 100 : 0;
+  const slDist = st.activeSL ? Math.abs(fill.entry - st.activeSL) : 0;
+  const riskUsd = slDist > 0 ? slDist * qty : (st.activeRiskUsd || config.maxLossUsd || 6);
+  st.activeRiskUsd = riskUsd;
+  st.openR = riskUsd > 0 ? st.openPnl / riskUsd : 0;
+  st.xmSynced = true;
+}
+
 function recomputeAndRender(data, updatedSym) {
   lastData = data;
   const toRun = updatedSym ? [updatedSym] : SCANNER_SYMBOLS;
@@ -414,7 +489,8 @@ function recomputeAndRender(data, updatedSym) {
   for (const sym of toRun) {
     const d = data[sym];
     if (!d || !d.candles.length) continue;
-    resultsBySym[sym] = runStrategyV2(d.candles, d.htfCandles, { ...config, symbol: sym });
+    resultsBySym[sym] = runStrategyV2(d.candles, d.htfCandles, getEffectiveConfigForFeed(sym, d.source));
+    if (d.source === "XM_MT5") applyXmFillToState(sym, resultsBySym[sym]);
   }
 
   let totTrades = 0, totWins = 0, totLosses = 0, totPnl = 0, totGrossP = 0, totGrossL = 0;
@@ -678,7 +754,7 @@ async function syncTradesToFile() {
             qty: st.activeQty,
             notionalUsd: st.notionalUsd,
             riskUsd: st.activeRiskUsd,
-            fee: (st.activeEntry + r.lastPrice) * st.activeQty * (config.feePct / 200),
+            fee: (st.activeEntry + r.lastPrice) * st.activeQty * ((lastData?.[sym]?.source === "XM_MT5" ? 0 : config.feePct) / 200),
             pctMove: st.openPnlPct ?? 0,
             rMult: st.openR ?? 0,
             reason: st.beHit ? "OPEN (BE+)" : "OPEN",
@@ -1012,6 +1088,11 @@ document.getElementById("btnSettings").addEventListener("click", () => {
   document.getElementById("cfg_useHtfSt").checked = Boolean(config.useHtfSt);
   document.getElementById("cfg_useVolConfirm").checked = Boolean(config.useVolConfirm);
   document.getElementById("cfg_volMult").value = config.volMult ?? 1.5;
+  document.getElementById("cfg_useSessionFilter").checked = Boolean(config.useSessionFilter);
+  document.getElementById("cfg_sessionStartUtc").value = config.sessionStartUtc ?? 12;
+  document.getElementById("cfg_sessionEndUtc").value = config.sessionEndUtc ?? 24;
+  document.getElementById("cfg_useAdxFilter").checked = Boolean(config.useAdxFilter);
+  document.getElementById("cfg_adxMin").value = config.adxMin ?? 20;
   document.getElementById("cfg_useBe").checked = Boolean(config.useBe);
   document.getElementById("cfg_useXmSpreadGuard").checked = config.useXmSpreadGuard !== false;
   document.getElementById("cfg_maxSpreadPctOfSl").value = config.maxSpreadPctOfSl ?? 20;
@@ -1137,6 +1218,13 @@ document.getElementById("btnSaveSettings").addEventListener("click", () => {
   config.useHtfSt = document.getElementById("cfg_useHtfSt").checked;
   config.useVolConfirm = document.getElementById("cfg_useVolConfirm").checked;
   config.volMult = parseFloat(document.getElementById("cfg_volMult").value) || 1.5;
+  config.useSessionFilter = document.getElementById("cfg_useSessionFilter").checked;
+  const sUtc = parseInt(document.getElementById("cfg_sessionStartUtc").value, 10);
+  const eUtc = parseInt(document.getElementById("cfg_sessionEndUtc").value, 10);
+  config.sessionStartUtc = Number.isFinite(sUtc) ? Math.max(0, Math.min(23, sUtc)) : 12;
+  config.sessionEndUtc = Number.isFinite(eUtc) ? Math.max(1, Math.min(24, eUtc)) : 24;
+  config.useAdxFilter = document.getElementById("cfg_useAdxFilter").checked;
+  config.adxMin = parseInt(document.getElementById("cfg_adxMin").value, 10) || 20;
   config.useBe = document.getElementById("cfg_useBe").checked;
   config.useXmSpreadGuard = document.getElementById("cfg_useXmSpreadGuard").checked;
   config.maxSpreadPctOfSl = parseFloat(document.getElementById("cfg_maxSpreadPctOfSl").value) || 20;
@@ -1267,7 +1355,7 @@ function buildReportData() {
           exit: r.lastPrice,
           qty: st.activeQty,
           notionalUsd: st.notionalUsd || 0,
-          fee: (st.activeEntry + r.lastPrice) * st.activeQty * (config.feePct / 200),
+          fee: (st.activeEntry + r.lastPrice) * st.activeQty * ((lastData?.[sym]?.source === "XM_MT5" ? 0 : config.feePct) / 200),
           pctMove: st.openPnlPct ?? 0,
           rMult: st.openR ?? 0,
           reason: st.beHit ? "OPEN (BE+)" : "OPEN",

@@ -219,6 +219,15 @@
             <label><input type="checkbox" id="cfg_useHtfSt" /> Use HTF SuperTrend Filter</label>
             <label><input type="checkbox" id="cfg_useVolConfirm" /> Volume Confirm (ST)</label>
             <label>Vol × SMA20 <input type="number" id="cfg_volMult" step="0.1" min="0.5" max="5" /></label>
+            <label><input type="checkbox" id="cfg_useSessionFilter" /> Session Filter (UTC)</label>
+            <label>Session UTC (Start–End)
+              <div style="display:flex;gap:6px;">
+                <input type="number" id="cfg_sessionStartUtc" min="0" max="23" style="width:65px;" />
+                <input type="number" id="cfg_sessionEndUtc" min="1" max="24" style="width:65px;" />
+              </div>
+            </label>
+            <label><input type="checkbox" id="cfg_useAdxFilter" /> ADX Chop Filter</label>
+            <label>Min ADX <input type="number" id="cfg_adxMin" step="1" min="10" max="45" /></label>
           </div>
         </div>
         <div class="cfg-section">

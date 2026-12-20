@@ -301,7 +301,10 @@ void ProcessCommand(string line) {
       if(!PositionSelectByTicket(ticket)) return;
       double curSL = PositionGetDouble(POSITION_SL);
       double curTP = PositionGetDouble(POSITION_TP);
-      double newSL = NormalizeDouble(slPx, digits);
+      // SELL SL triggers on Ask (Bid + spread), while app SL is Bid-based
+      double newSL = (posType == POSITION_TYPE_SELL)
+         ? NormalizeDouble(slPx + spread, digits)
+         : NormalizeDouble(slPx, digits);
 
       // Only tighten SL in profitable direction + respect broker stops level
       if(posType == POSITION_TYPE_BUY) {
@@ -340,7 +343,8 @@ void ProcessCommand(string line) {
       }
 
       double entryPx = isBuy ? ask : bid;
-      double normSL  = NormalizeDouble(slPx, digits);
+      // SELL SL triggers on Ask (Bid + spread), so add spread buffer to match app's Bid SL
+      double normSL  = isBuy ? NormalizeDouble(slPx, digits) : NormalizeDouble(slPx + spread, digits);
       double normTP  = tpPx > 0 ? NormalizeDouble(tpPx, digits) : 0.0;
 
       // Validate SL side
@@ -353,9 +357,9 @@ void ProcessCommand(string line) {
          return;
       }
 
-      // LIVE XM SPREAD GUARD (prevents high-spread altcoin losses like DOGE!)
-      double slDist = MathAbs(entryPx - normSL);
-      double spreadPctOfSl = slDist > 0 ? (spread / slDist) * 100.0 : 999.0;
+      // LIVE XM SPREAD GUARD (measured against Bid-based SL distance so guard stays strict)
+      double rawSlDist = MathAbs(entryPx - NormalizeDouble(slPx, digits));
+      double spreadPctOfSl = rawSlDist > 0 ? (spread / rawSlDist) * 100.0 : 999.0;
       if(spreadPctOfSl > maxSprdPct) {
          SendAck(id, action, xmSym, "SKIP_SPREAD", "0", DoubleToString(spreadPctOfSl, 1),
                  "XM Spread too wide (" + DoubleToString(spreadPctOfSl, 1) + "% of SL > " + DoubleToString(maxSprdPct, 0) + "%)");

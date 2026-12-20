@@ -56,6 +56,11 @@ export const DEFAULT_CONFIG_V2 = {
   useHtfSt: false, // Best OFF on 1h; ON recommended for 5m/15m
   useVolConfirm: true, // Require volume >= volMult * SMA20 on SuperTrend entries
   volMult: 1.5,
+  useSessionFilter: true, // Trade only during active London/NY hours (UTC)
+  sessionStartUtc: 12,
+  sessionEndUtc: 24,
+  useAdxFilter: false, // Optional ADX >= adxMin & +DI/-DI alignment chop filter
+  adxMin: 20,
   useBe: true,
   beTriggerR: 1.0,
   beLockR: 0.2,
@@ -538,6 +543,27 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
     const htfT = cfg.useHtfSt ? getHtfTrendAt(c.time) : 0;
 
     const tryEnter = (dir, source, candEntry, candSL, extraTag) => {
+      if (cfg.useSessionFilter) {
+        const hr = new Date(c.time * 1000).getUTCHours();
+        const sHr = Number(cfg.sessionStartUtc ?? 12);
+        const eHr = Number(cfg.sessionEndUtc ?? 24);
+        const inSession = sHr <= eHr ? (hr >= sHr && hr < eHr) : (hr >= sHr || hr < eHr);
+        if (!inSession) {
+          skippedSignals++;
+          return false;
+        }
+      }
+      if (cfg.useAdxFilter) {
+        const minAdx = Number(cfg.adxMin) > 0 ? Number(cfg.adxMin) : 20;
+        const adxVal = adxData.adx[i];
+        const pdiVal = adxData.pdi[i];
+        const mdiVal = adxData.mdi[i];
+        const diOk = dir === 1 ? pdiVal > mdiVal : mdiVal > pdiVal;
+        if (adxVal === null || adxVal < minAdx || !diOk) {
+          skippedSignals++;
+          return false;
+        }
+      }
       const candSlDist = dir === 1 ? candEntry - candSL : candSL - candEntry;
       if (candSlDist <= 0) return false;
       // XM Real Spread Guard: skip if XM spread exceeds maxSpreadPctOfSl % of SL distance

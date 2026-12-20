@@ -688,7 +688,7 @@ http.createServer(async (req, res) => {
       lastHeartbeatSecAgo: ageSec,
       account: mt5AccountInfo,
       pendingCount: mt5Queue.length,
-      logs: mt5ExecLogs.slice(0, 15),
+      logs: mt5ExecLogs.slice(0, 30),
       config: loadMt5Config(),
     });
   }
