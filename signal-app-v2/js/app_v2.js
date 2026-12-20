@@ -285,15 +285,17 @@ function loadConfig() {
         }
       }
     }
-    // Auto-migrate v2 -> v3 -> v6 (Option 1: ST 3.0 + BE 1.0R + Liq 2.0R + Pure ST)
+    // Auto-migrate v2 -> v3 -> v6 -> v7 (Volume Confirmation on ST)
     const upgradeV3 = (saved.sizingVersion || 1) < 3;
     const upgradeV6 = (saved.sizingVersion || 1) < 6;
+    const upgradeV7 = (saved.sizingVersion || 1) < 7;
     return {
       ...DEFAULT_CONFIG_V2,
       ...saved,
       ...(upgradeV3 ? { sizingMode: "risk", stMult: 3.5, beTriggerR: 1.5, beLockR: 0.2 } : {}),
       ...(upgradeV6 ? { stMult: 3.0, beTriggerR: 1.0, liqTpR: 2.0, useEma200: false } : {}),
-      sizingVersion: 6,
+      ...(upgradeV7 ? { useVolConfirm: true, volMult: 1.5 } : {}),
+      sizingVersion: 7,
       coinLots,
       xmContractSizes,
     };
@@ -1008,6 +1010,8 @@ document.getElementById("btnSettings").addEventListener("click", () => {
   document.getElementById("cfg_beLockR").value = config.beLockR;
   document.getElementById("cfg_useEma200").checked = Boolean(config.useEma200);
   document.getElementById("cfg_useHtfSt").checked = Boolean(config.useHtfSt);
+  document.getElementById("cfg_useVolConfirm").checked = Boolean(config.useVolConfirm);
+  document.getElementById("cfg_volMult").value = config.volMult ?? 1.5;
   document.getElementById("cfg_useBe").checked = Boolean(config.useBe);
   document.getElementById("cfg_useXmSpreadGuard").checked = config.useXmSpreadGuard !== false;
   document.getElementById("cfg_maxSpreadPctOfSl").value = config.maxSpreadPctOfSl ?? 20;
@@ -1131,6 +1135,8 @@ document.getElementById("btnSaveSettings").addEventListener("click", () => {
   config.beLockR = parseFloat(document.getElementById("cfg_beLockR").value) || 0.15;
   config.useEma200 = document.getElementById("cfg_useEma200").checked;
   config.useHtfSt = document.getElementById("cfg_useHtfSt").checked;
+  config.useVolConfirm = document.getElementById("cfg_useVolConfirm").checked;
+  config.volMult = parseFloat(document.getElementById("cfg_volMult").value) || 1.5;
   config.useBe = document.getElementById("cfg_useBe").checked;
   config.useXmSpreadGuard = document.getElementById("cfg_useXmSpreadGuard").checked;
   config.maxSpreadPctOfSl = parseFloat(document.getElementById("cfg_maxSpreadPctOfSl").value) || 20;

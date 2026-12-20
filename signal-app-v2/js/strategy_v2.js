@@ -54,6 +54,8 @@ export const DEFAULT_CONFIG_V2 = {
   useEma200: false,
   emaLen: 200,
   useHtfSt: false, // Best OFF on 1h; ON recommended for 5m/15m
+  useVolConfirm: true, // Require volume >= volMult * SMA20 on SuperTrend entries
+  volMult: 1.5,
   useBe: true,
   beTriggerR: 1.0,
   beLockR: 0.2,
@@ -614,16 +616,18 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
     }
 
     if (posDir === 0 && allowST) {
+      const volMult = Number(cfg.volMult) > 0 ? Number(cfg.volMult) : 1.5;
+      const volOk = !cfg.useVolConfirm || volSma[i] === null || volSma[i] <= 0 || (c.volume || 0) >= volSma[i] * volMult;
       if (buyFlip) {
         const emaOk = !cfg.useEma200 || (ema200[i] !== null && c.close > ema200[i]);
         const htfOk = !cfg.useHtfSt || htfT === 1;
-        if (emaOk && htfOk && st.up[i] !== null && st.up[i] < c.close) {
+        if (emaOk && htfOk && volOk && st.up[i] !== null && st.up[i] < c.close) {
           tryEnter(1, "ST", c.close, st.up[i], "SUPERTREND BUY");
         }
       } else if (sellFlip) {
         const emaOk = !cfg.useEma200 || (ema200[i] !== null && c.close < ema200[i]);
         const htfOk = !cfg.useHtfSt || htfT === -1;
-        if (emaOk && htfOk && st.dn[i] !== null && st.dn[i] > c.close) {
+        if (emaOk && htfOk && volOk && st.dn[i] !== null && st.dn[i] > c.close) {
           tryEnter(-1, "ST", c.close, st.dn[i], "SUPERTREND SELL");
         }
       }
