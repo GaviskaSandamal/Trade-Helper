@@ -14,6 +14,7 @@ const DEFAULT_MT5 = {
   tradeBe: true,
   tradeTrail: true,
   tradeClose: true,
+  perCoinPresets: true,
 };
 let mt5Config = (() => {
   try { return { ...DEFAULT_MT5, ...JSON.parse(localStorage.getItem(MT5_STORAGE_KEY) || "{}") }; }
@@ -434,11 +435,18 @@ function showToast(ev) {
 // ============================================================================
 // Render All 6 Coins + Active Chart
 // ============================================================================
+const MT5_PER_COIN_5M_PRESETS = {
+  BTCUSDT: { useEma200: true },
+  ETHUSDT: { stMult: 3.5, useEma200: false },
+};
+
 function getEffectiveConfigForFeed(sym, feedSource) {
   const isMt5 = feedSource === "XM_MT5";
   if (isMt5) {
+    const preset = mt5Config.perCoinPresets !== false && config.tf === "5m" ? (MT5_PER_COIN_5M_PRESETS[sym] || {}) : {};
     return {
       ...config,
+      ...preset,
       symbol: sym,
       feePct: 0,
       useXmSpreadGuard: config.useXmSpreadGuard !== false,
@@ -803,7 +811,8 @@ function renderActiveCoin(fit) {
   candleSeries.setData(d.candles.map((c) => ({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close })));
   stUpSeries.setData(r.series.stUp);
   stDnSeries.setData(r.series.stDn);
-  ema200Series.setData(config.useEma200 ? r.series.ema200 : []);
+  const effCfg = getEffectiveConfigForFeed(activeSymbol, lastData?.[activeSymbol]?.source);
+  ema200Series.setData(effCfg.useEma200 ? r.series.ema200 : []);
   candleSeries.setMarkers(r.markers);
 
   clearPriceLines();
@@ -1112,6 +1121,7 @@ document.getElementById("btnSettings").addEventListener("click", () => {
   document.getElementById("cfg_mt5Be").checked = mt5Config.tradeBe !== false;
   document.getElementById("cfg_mt5Trail").checked = mt5Config.tradeTrail !== false;
   document.getElementById("cfg_mt5Close").checked = mt5Config.tradeClose !== false;
+  document.getElementById("cfg_mt5PerCoin").checked = mt5Config.perCoinPresets !== false;
   pollMt5Status();
   document.getElementById("cfg_ntfyEntry").checked = ntfyConfig.notifyEntry !== false;
   document.getElementById("cfg_ntfyBe").checked = ntfyConfig.notifyBe !== false;
@@ -1250,6 +1260,7 @@ document.getElementById("btnSaveSettings").addEventListener("click", () => {
     tradeBe: document.getElementById("cfg_mt5Be").checked,
     tradeTrail: document.getElementById("cfg_mt5Trail").checked,
     tradeClose: document.getElementById("cfg_mt5Close").checked,
+    perCoinPresets: document.getElementById("cfg_mt5PerCoin").checked,
   };
   localStorage.setItem(MT5_STORAGE_KEY, JSON.stringify(mt5Config));
   fetch("./api/mt5/config", {

@@ -22,6 +22,7 @@ const DEFAULT_MT5_CONFIG = {
   tradeBe: true,
   tradeTrail: true,
   tradeClose: true,
+  perCoinPresets: true,
   // Paused: "BNBUSDT", "GOLD", "US500"
   allowedSymbols: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"],
 };
@@ -228,6 +229,7 @@ function saveMt5Config(cfg) {
     tradeBe: cfg.tradeBe !== false,
     tradeTrail: cfg.tradeTrail !== false,
     tradeClose: cfg.tradeClose !== false,
+    perCoinPresets: cfg.perCoinPresets !== false,
     allowedSymbols: Array.isArray(cfg.allowedSymbols) && cfg.allowedSymbols.length ? cfg.allowedSymbols : DEFAULT_MT5_CONFIG.allowedSymbols,
   };
   fs.writeFileSync(MT5_CONFIG_FILE, JSON.stringify(merged, null, 2), "utf8");
