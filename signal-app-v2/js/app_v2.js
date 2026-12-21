@@ -1,5 +1,5 @@
-import { MultiCoinBinanceFeed } from "./binance_multi.js?v=18";
-import { DEFAULT_COIN_LOTS, DEFAULT_CONFIG_V2, DEFAULT_XM_CONTRACT_SIZES, SCANNER_SYMBOLS, runStrategyV2 } from "./strategy_v2.js?v=18";
+import { MultiCoinBinanceFeed } from "./binance_multi.js?v=26";
+import { DEFAULT_COIN_LOTS, DEFAULT_CONFIG_V2, DEFAULT_XM_CONTRACT_SIZES, DEFAULT_XM_SPREAD_PCT, SCANNER_SYMBOLS, runStrategyV2 } from "./strategy_v2.js?v=26";
 import { alerts } from "./alerts.js";
 
 const STORAGE_KEY = "st_v2_config";
@@ -15,11 +15,23 @@ const DEFAULT_MT5 = {
   tradeTrail: true,
   tradeClose: true,
   perCoinPresets: true,
+  manualAutoSl: "off",
+  manualStPeriod: 10,
+  manualStMult: 3.0,
 };
 let mt5Config = (() => {
   try { return { ...DEFAULT_MT5, ...JSON.parse(localStorage.getItem(MT5_STORAGE_KEY) || "{}") }; }
   catch { return { ...DEFAULT_MT5 }; }
 })();
+
+function syncManualAutoSlUi() {
+  const sel = document.getElementById("manualAutoSlSelect");
+  if (!sel) return;
+  const mode = mt5Config.manualAutoSl === "5m" || mt5Config.manualAutoSl === "15m" ? mt5Config.manualAutoSl : "off";
+  sel.value = mode;
+  sel.style.borderColor = mode !== "off" ? "#22c55e" : "";
+  sel.style.color = mode !== "off" ? "#86efac" : "";
+}
 
 async function loadServerMt5Config() {
   try {
@@ -29,6 +41,7 @@ async function loadServerMt5Config() {
       if (json.ok && json.config) {
         mt5Config = { ...DEFAULT_MT5, ...json.config };
         localStorage.setItem(MT5_STORAGE_KEY, JSON.stringify(mt5Config));
+        syncManualAutoSlUi();
       }
     }
   } catch (_) {}
@@ -36,6 +49,12 @@ async function loadServerMt5Config() {
 loadServerMt5Config();
 
 const xmExecFills = new Map(); // eventId -> { lot, entry, sl }
+const seenAutoManualLogIds = new Set();
+let autoManualLogsSeeded = false;
+let mt5Connected = false;
+let mt5Quotes = {}; // sym -> { bid, ask, spread, spreadPct, contractSize, tickSize, tickValue }
+let mt5Positions = {}; // sym -> { ticket, dir, lots, openPrice, curPrice, sl, tp, profit, swap, commission, netProfit, openTime, magic }
+let lastMt5TelemetrySig = "";
 
 function syncXmFillsFromLogs(logs) {
   let changed = false;
@@ -57,12 +76,59 @@ function syncXmFillsFromLogs(logs) {
   return changed;
 }
 
+function applyLiveQuotesToCandles() {
+  if (!lastData) return;
+  for (const sym of SCANNER_SYMBOLS) {
+    const d = lastData[sym];
+    const q = mt5Quotes[sym];
+    if (!d || d.source !== "XM_MT5" || !Array.isArray(d.candles) || !d.candles.length || !(q?.bid > 0)) continue;
+    const last = d.candles[d.candles.length - 1];
+    if (!last || last.isClosed) continue;
+    last.close = q.bid;
+    if (q.bid > last.high) last.high = q.bid;
+    if (q.bid < last.low) last.low = q.bid;
+  }
+}
+
 async function pollMt5Status() {
   try {
     const res = await fetch("./api/mt5/status", { cache: "no-store" });
     if (!res.ok) return;
     const st = await res.json();
-    if (syncXmFillsFromLogs(st.logs) && lastData) {
+    mt5Connected = Boolean(st.connected);
+    mt5Quotes = st.quotes || {};
+    mt5Positions = st.connected ? (st.positions || {}) : {};
+    if (st.config && st.config.manualAutoSl && st.config.manualAutoSl !== mt5Config.manualAutoSl) {
+      mt5Config.manualAutoSl = st.config.manualAutoSl;
+      syncManualAutoSlUi();
+    }
+    // Toast whenever EA auto-trails a manual position's SL in the background
+    for (const lg of st.logs || []) {
+      if (lg && lg.action === "AUTO_MANUAL_ST_SL" && lg.id) {
+        if (!autoManualLogsSeeded) {
+          seenAutoManualLogIds.add(lg.id);
+        } else if (!seenAutoManualLogIds.has(lg.id)) {
+          seenAutoManualLogIds.add(lg.id);
+          showToast({
+            type: lg.status === "OK" ? "TP1" : "SELL",
+            symbol: lg.symbol || "XM",
+            time: Math.floor(Date.now() / 1000),
+            msg: `[Auto Manual SL] ${lg.msg}`,
+          });
+        }
+      }
+    }
+    autoManualLogsSeeded = true;
+    const fillsChanged = syncXmFillsFromLogs(st.logs);
+    const quoteParts = SCANNER_SYMBOLS.map((s) => {
+      const q = mt5Quotes[s];
+      const p = mt5Positions[s];
+      return `${s}:${q ? `${q.bid}/${q.ask}` : "-"}:${p ? `${p.ticket}/${p.lots}/${p.curPrice}/${p.sl}/${p.netProfit}` : "-"}`;
+    }).join("|");
+    const telemetryChanged = quoteParts !== lastMt5TelemetrySig;
+    lastMt5TelemetrySig = quoteParts;
+    if ((fillsChanged || telemetryChanged) && lastData && Object.keys(lastData).length) {
+      applyLiveQuotesToCandles();
       recomputeAndRender(lastData, null);
     }
     const btn = document.getElementById("btnMt5Status");
@@ -94,8 +160,8 @@ async function pollMt5Status() {
     }
   } catch (_) {}
 }
-setInterval(pollMt5Status, 4000);
-setTimeout(pollMt5Status, 1200);
+setInterval(pollMt5Status, 2000);
+setTimeout(pollMt5Status, 800);
 
 async function sendMt5CommandForEvent(ev) {
   if (!mt5Config.enabled) return;
@@ -442,12 +508,28 @@ const MT5_PER_COIN_5M_PRESETS = {
 
 function getEffectiveConfigForFeed(sym, feedSource) {
   const isMt5 = feedSource === "XM_MT5";
+  const q = mt5Quotes[sym] || lastData?.[sym]?.quote || null;
+  const liveCs = q?.contractSize > 0 ? q.contractSize : (Number(config.xmContractSizes?.[sym]) || DEFAULT_XM_CONTRACT_SIZES[sym] || 1);
+  const pointValuePerLot = (q?.tickSize > 0 && q?.tickValue > 0) ? (q.tickValue / q.tickSize) : liveCs;
+  const liveSpreadPct = (q?.bid > 0 && q?.ask >= q.bid)
+    ? ((q.ask - q.bid) / q.bid) * 100
+    : (Number(config.xmSpreadPct?.[sym]) ?? DEFAULT_XM_SPREAD_PCT[sym] ?? 0.1);
+  const xmContractSizes = { ...(config.xmContractSizes || DEFAULT_XM_CONTRACT_SIZES), [sym]: liveCs };
+  const xmSpreadPct = { ...(config.xmSpreadPct || DEFAULT_XM_SPREAD_PCT), [sym]: liveSpreadPct };
+
   if (isMt5) {
     const preset = mt5Config.perCoinPresets !== false && config.tf === "5m" ? (MT5_PER_COIN_5M_PRESETS[sym] || {}) : {};
     return {
       ...config,
       ...preset,
       symbol: sym,
+      isMt5Feed: true,
+      liveBid: q?.bid || 0,
+      liveAsk: q?.ask || 0,
+      liveSpreadAbs: q?.bid > 0 && q?.ask >= q.bid ? (q.ask - q.bid) : -1,
+      pointValuePerLot,
+      xmContractSizes,
+      xmSpreadPct,
       feePct: 0,
       useXmSpreadGuard: config.useXmSpreadGuard !== false,
       maxLossUsd: mt5Config.enabled && Number(mt5Config.maxRiskUsd) > 0 ? Number(mt5Config.maxRiskUsd) : config.maxLossUsd,
@@ -457,34 +539,111 @@ function getEffectiveConfigForFeed(sym, feedSource) {
   return {
     ...config,
     symbol: sym,
+    isMt5Feed: false,
+    pointValuePerLot,
+    xmContractSizes,
+    xmSpreadPct,
     feePct: Number.isFinite(Number(config.feePct)) ? Number(config.feePct) : 0.08,
-    useXmSpreadGuard: false,
+    useXmSpreadGuard: config.useXmSpreadGuard !== false,
   };
 }
 
 function applyXmFillToState(sym, r) {
   const st = r?.state;
-  if (!st || st.posDir === 0 || !st.activeEntryTime) return;
+  if (!st) return;
+  const q = mt5Quotes[sym] || lastData?.[sym]?.quote || null;
+  const cs = (q?.contractSize > 0 ? q.contractSize : null) || Number(config.xmContractSizes?.[sym]) || DEFAULT_XM_CONTRACT_SIZES[sym] || 1;
+  const ptVal = (q?.tickSize > 0 && q?.tickValue > 0) ? (q.tickValue / q.tickSize) : cs;
+  const livePos = mt5Connected ? (mt5Positions[sym] || null) : (lastData?.[sym]?.position || null);
+
+  // 1. Direct live open XM MT5 position sync (matches XM Profit, Entry, Current Bid/Ask, Lot & SL 100%)
+  if (livePos && livePos.lots > 0 && livePos.openPrice > 0) {
+    const pDir = livePos.dir === "SELL" ? -1 : 1;
+    const qty = livePos.lots * cs;
+    const markPx = livePos.curPrice > 0
+      ? livePos.curPrice
+      : (pDir === 1 ? (q?.bid || r.lastPrice) : (q?.ask || r.lastPrice));
+    const sameStrategyDir = st.posDir === pDir;
+    st.posDir = pDir;
+    if (!sameStrategyDir) {
+      st.activeSource = livePos.magic === 202602 ? (st.activeSource || "ST") : "XM";
+      st.beHit = false;
+      st.slTrailed = false;
+    }
+    st.activeEntry = livePos.openPrice;
+    st.markPrice = markPx;
+    st.activeLots = livePos.lots;
+    st.activeQty = qty;
+    st.contractSize = cs;
+    st.pointValuePerLot = ptVal;
+    st.notionalUsd = livePos.openPrice * qty;
+    if (livePos.openTime > 0 && (!sameStrategyDir || !st.activeEntryTime)) {
+      st.activeEntryTime = livePos.openTime;
+    }
+    if (livePos.sl > 0) {
+      st.activeSL = livePos.sl;
+      st.displaySL = livePos.sl;
+    } else {
+      st.activeSL = null;
+      st.displaySL = null;
+    }
+    if (livePos.tp > 0) {
+      st.activeTP = livePos.tp;
+    }
+    const calcPnl = (pDir === 1 ? markPx - livePos.openPrice : livePos.openPrice - markPx) * livePos.lots * ptVal;
+    st.openPnl = Number.isFinite(livePos.netProfit) ? livePos.netProfit : calcPnl;
+    st.openPnlPct = livePos.openPrice > 0
+      ? ((pDir === 1 ? markPx - livePos.openPrice : livePos.openPrice - markPx) / livePos.openPrice) * 100
+      : 0;
+    if (livePos.sl > 0) {
+      st.lockedPnl = (pDir === 1 ? livePos.sl - livePos.openPrice : livePos.openPrice - livePos.sl) * livePos.lots * ptVal
+        + (livePos.swap || 0) + (livePos.commission || 0);
+      if (st.lockedPnl >= 0) st.beHit = true;
+    } else {
+      st.lockedPnl = null;
+    }
+    const slDist = livePos.sl > 0 ? Math.abs(livePos.openPrice - livePos.sl) : 0;
+    const slRisk = !st.beHit && slDist > 0 ? slDist * livePos.lots * ptVal : 0;
+    const riskUsd = slRisk > 0 ? slRisk : (st.activeRiskUsd > 0 ? st.activeRiskUsd : (mt5Config.maxRiskUsd || config.maxLossUsd || 6));
+    st.activeRiskUsd = riskUsd;
+    st.openR = riskUsd > 0 ? st.openPnl / riskUsd : 0;
+    st.xmSynced = true;
+    st.xmLivePos = true;
+    st.xmIsManual = livePos.magic !== 202602;
+    st.xmTicket = livePos.ticket;
+    return;
+  }
+
+  // 2. Fallback to EA execution ACK log (BUY marks at Bid, SELL marks at Ask)
+  if (st.posDir === 0 || !st.activeEntryTime) return;
   const src = (st.activeSource || "ST").toLowerCase();
   const dir = st.posDir === 1 ? "buy" : "sell";
   const evId = `${src}-${dir}-${sym}-${st.activeEntryTime}`;
   const fill = xmExecFills.get(evId);
   if (!fill) return;
-  const cs = Number(config.xmContractSizes?.[sym]) || DEFAULT_XM_CONTRACT_SIZES[sym] || 1;
   const qty = fill.lot * cs;
   if (!(qty > 0)) return;
+  const curBid = q?.bid > 0 ? q.bid : r.lastPrice;
+  const curAsk = q?.ask >= curBid ? q.ask : (curBid + (st.liveSpread || 0));
+  const markPx = st.posDir === 1 ? curBid : curAsk;
   st.activeEntry = fill.entry;
+  st.markPrice = markPx;
   st.activeLots = fill.lot;
   st.activeQty = qty;
   st.notionalUsd = fill.entry * qty;
   if (!st.beHit && !st.slTrailed && fill.sl > 0) {
     st.activeSL = fill.sl;
+    st.displaySL = fill.sl;
   }
-  const diff = st.posDir === 1 ? r.lastPrice - fill.entry : fill.entry - r.lastPrice;
-  st.openPnl = diff * qty;
+  const diff = st.posDir === 1 ? markPx - fill.entry : fill.entry - markPx;
+  st.openPnl = diff * fill.lot * ptVal;
   st.openPnlPct = fill.entry > 0 ? (diff / fill.entry) * 100 : 0;
-  const slDist = st.activeSL ? Math.abs(fill.entry - st.activeSL) : 0;
-  const riskUsd = slDist > 0 ? slDist * qty : (st.activeRiskUsd || config.maxLossUsd || 6);
+  const effSl = st.displaySL ?? st.activeSL;
+  if (effSl > 0) {
+    st.lockedPnl = (st.posDir === 1 ? effSl - fill.entry : fill.entry - effSl) * fill.lot * ptVal;
+  }
+  const slDist = effSl ? Math.abs(fill.entry - effSl) : 0;
+  const riskUsd = !st.beHit && slDist > 0 ? slDist * fill.lot * ptVal : (st.activeRiskUsd || config.maxLossUsd || 6);
   st.activeRiskUsd = riskUsd;
   st.openR = riskUsd > 0 ? st.openPnl / riskUsd : 0;
   st.xmSynced = true;
@@ -498,7 +657,7 @@ function recomputeAndRender(data, updatedSym) {
     const d = data[sym];
     if (!d || !d.candles.length) continue;
     resultsBySym[sym] = runStrategyV2(d.candles, d.htfCandles, getEffectiveConfigForFeed(sym, d.source));
-    if (d.source === "XM_MT5") applyXmFillToState(sym, resultsBySym[sym]);
+    if (d.source === "XM_MT5" || (mt5Connected && mt5Positions[sym])) applyXmFillToState(sym, resultsBySym[sym]);
   }
 
   let totTrades = 0, totWins = 0, totLosses = 0, totPnl = 0, totGrossP = 0, totGrossL = 0;
@@ -756,13 +915,13 @@ async function syncTradesToFile() {
             exitTime: null,
             durationMin: Math.max(0, Math.round((Date.now() / 1000 - st.activeEntryTime) / 60)),
             entry: st.activeEntry,
-            exit: r.lastPrice,
-            sl: st.activeSL,
+            exit: st.markPrice ?? r.lastPrice,
+            sl: st.displaySL ?? st.activeSL,
             tp: st.activeTP,
             qty: st.activeQty,
             notionalUsd: st.notionalUsd,
             riskUsd: st.activeRiskUsd,
-            fee: (st.activeEntry + r.lastPrice) * st.activeQty * ((lastData?.[sym]?.source === "XM_MT5" ? 0 : config.feePct) / 200),
+            fee: (st.activeEntry + (st.markPrice ?? r.lastPrice)) * st.activeQty * ((lastData?.[sym]?.source === "XM_MT5" ? 0 : config.feePct) / 200),
             pctMove: st.openPnlPct ?? 0,
             rMult: st.openR ?? 0,
             reason: st.beHit ? "OPEN (BE+)" : "OPEN",
@@ -821,19 +980,21 @@ function renderActiveCoin(fit) {
     if (st.nearestBsl !== null) addPriceLine(st.nearestBsl, "BSL (SELL LIQ)", "#f59e0b", LightweightCharts.LineStyle.Dotted, 1);
     if (st.nearestSsl !== null) addPriceLine(st.nearestSsl, "SSL (BUY LIQ)", "#06b6d4", LightweightCharts.LineStyle.Dotted, 1);
   }
+  const shownSL = st.displaySL ?? st.activeSL;
   if (st.posDir !== 0) {
-    addPriceLine(st.activeEntry, st.activeSource === "LIQ" ? "LIQ ENTRY" : "ENTRY", "#94a3b8", LightweightCharts.LineStyle.Dashed, 1);
-    addPriceLine(st.activeSL, st.beHit ? "BE+ / TRAIL SL" : (st.activeSource === "LIQ" ? "LIQ SL" : "ST SL"), st.beHit ? "#06b6d4" : "#ef4444", LightweightCharts.LineStyle.Solid, 2);
+    addPriceLine(st.activeEntry, st.activeSource === "LIQ" ? "LIQ ENTRY" : (st.xmLivePos ? "XM ENTRY" : "ENTRY"), "#94a3b8", LightweightCharts.LineStyle.Dashed, 1);
+    addPriceLine(shownSL, st.beHit ? "BE+ / TRAIL SL" : (st.activeSource === "LIQ" ? "LIQ SL" : "ST SL"), st.beHit ? "#06b6d4" : "#ef4444", LightweightCharts.LineStyle.Solid, 2);
     if (st.activeTP !== null) addPriceLine(st.activeTP, `LIQ TP (${config.liqTpR}R)`, "#22c55e", LightweightCharts.LineStyle.Dashed, 2);
   }
 
   // Position Badge & Top Strip Current Trade Profit
   const posBadge = document.getElementById("posBadge");
   const ctStatusBadge = document.getElementById("ctStatusBadge");
-  const srcPrefix = st.activeSource === "LIQ" ? "LIQ " : "";
+  const srcPrefix = st.activeSource === "LIQ" ? "LIQ " : (st.activeSource === "XM" ? "XM " : "");
+  const xmTag = st.xmLivePos ? " • XM" : "";
   const badgeText =
-    st.posDir === 1 ? (st.beHit ? `${srcPrefix}BUY (BE+)` : `IN ${srcPrefix}BUY`)
-    : st.posDir === -1 ? (st.beHit ? `${srcPrefix}SELL (BE+)` : `IN ${srcPrefix}SELL`)
+    st.posDir === 1 ? (st.beHit ? `${srcPrefix}BUY (BE+)${xmTag}` : `IN ${srcPrefix}BUY${xmTag}`)
+    : st.posDir === -1 ? (st.beHit ? `${srcPrefix}SELL (BE+)${xmTag}` : `IN ${srcPrefix}SELL${xmTag}`)
     : `${activeSymbol.replace("USDT", "")} FLAT`;
   const badgeCls = st.posDir === 1 ? "badge badge-buy" : st.posDir === -1 ? "badge badge-sell" : "badge badge-flat";
   posBadge.textContent = badgeText;
@@ -842,7 +1003,7 @@ function renderActiveCoin(fit) {
   ctStatusBadge.className = badgeCls;
 
   document.getElementById("posEntry").textContent = st.posDir !== 0 ? `$${fmtPx(st.activeEntry)}` : "-";
-  document.getElementById("posSL").textContent = st.posDir !== 0 ? `$${fmtPx(st.activeSL)}` : "-";
+  document.getElementById("posSL").textContent = st.posDir !== 0 ? `$${fmtPx(shownSL)}` : "-";
   const posLockedEl = document.getElementById("posLocked");
   const livePnlEl = document.getElementById("posLivePnl");
   const tradeCard = document.getElementById("currentTradeCard");
@@ -883,11 +1044,17 @@ function renderActiveCoin(fit) {
     ctPnlPct.textContent = pctText;
     ctPnlPct.className = `pill ${isProfit ? "pill-ok" : "pill-loss"}`;
 
+    const isXmFeed = d.source === "XM_MT5" || Boolean(st.xmLivePos);
+    const entryLbl = document.getElementById("ctEntryLbl");
+    const currLbl = document.getElementById("ctCurrentLbl");
+    if (entryLbl) entryLbl.textContent = isXmFeed ? `Entry Price (${st.posDir === 1 ? "Ask" : "Bid"})` : "Entry Price";
+    if (currLbl) currLbl.textContent = isXmFeed ? `Current Price (${st.posDir === 1 ? "Bid" : "Ask"})` : "Current Price";
+
     document.getElementById("ctEntry").textContent = `$${fmtPx(st.activeEntry)}`;
     const ctCurr = document.getElementById("ctCurrent");
-    ctCurr.textContent = `$${fmtPx(r.lastPrice)}`;
+    ctCurr.textContent = `$${fmtPx(st.markPrice ?? r.lastPrice)}`;
     ctCurr.className = isProfit ? "up" : "down";
-    document.getElementById("ctSL").textContent = `$${fmtPx(st.activeSL)}`;
+    document.getElementById("ctSL").textContent = `$${fmtPx(shownSL)}`;
 
     const ctLocked = document.getElementById("ctLocked");
     if (st.lockedPnl !== null) {
@@ -902,7 +1069,13 @@ function renderActiveCoin(fit) {
     const lotDisp = st.activeLots !== undefined ? fmtQty(st.activeLots) : fmtQty(st.activeQty);
     document.getElementById("ctSize").textContent = `${lotDisp} XM lot • ${fmtQty(st.activeQty)} ${baseCoin} ($${st.notionalUsd.toFixed(0)})`;
     document.getElementById("ctOpened").textContent = st.activeEntryTime ? `${fmtDateTime(st.activeEntryTime)} (${fmtDuration(st.activeEntryTime)})` : "-";
+    const cardManRow = document.getElementById("cardManualStRow");
+    if (cardManRow) {
+      cardManRow.style.display = st.xmLivePos && st.xmIsManual ? "flex" : "none";
+    }
   } else {
+    const cardManRow = document.getElementById("cardManualStRow");
+    if (cardManRow) cardManRow.style.display = "none";
     livePnlEl.textContent = "$0.00";
     livePnlEl.className = "stat-val";
     posLockedEl.textContent = "-";
@@ -1084,6 +1257,148 @@ document.getElementById("btnMt5Status")?.addEventListener("click", () => {
   setTimeout(() => document.getElementById("cfg_mt5Section")?.scrollIntoView({ behavior: "smooth" }), 80);
 });
 
+async function triggerManualStSl(tf = "15m", targetSymbol = "ALL", triggerBtn = null) {
+  const origText = triggerBtn ? triggerBtn.textContent : "";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = `⏳ ${tf} ST SL...`;
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  try {
+    const res = await fetch("./api/mt5/manual-st-sl", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tf,
+        symbol: targetSymbol,
+        stPeriod: config.stPeriod || 10,
+        stMult: config.stMult || 3.0,
+      }),
+    });
+    const json = await res.json();
+    if (!res.ok || !json.ok) {
+      showToast({
+        type: "SELL",
+        symbol: targetSymbol,
+        time: nowSec,
+        msg: json.error || `Could not send ${tf} SuperTrend SL command to MT5.`,
+      });
+      return;
+    }
+
+    // Poll up to ~5s for EA execution ACK so user sees instant confirmation
+    let ackLog = null;
+    for (let attempt = 0; attempt < 7; attempt++) {
+      await new Promise((r) => setTimeout(r, 750));
+      const stRes = await fetch("./api/mt5/status", { cache: "no-store" });
+      if (!stRes.ok) continue;
+      const stJson = await stRes.json();
+      ackLog = (stJson.logs || []).find((l) => l.id === json.id);
+      if (ackLog) break;
+    }
+    await pollMt5Status();
+    if (ackLog) {
+      const toastType = ackLog.status === "OK" ? "BUY" : ackLog.status === "ERROR" || ackLog.status === "BLOCKED" ? "SELL" : "TP1";
+      showToast({
+        type: toastType,
+        symbol: ackLog.symbol || targetSymbol,
+        time: Math.floor(Date.now() / 1000),
+        msg: `[${tf} ST SL • ${ackLog.status}] ${ackLog.msg}`,
+      });
+    } else {
+      showToast({
+        type: "TP1",
+        symbol: targetSymbol,
+        time: Math.floor(Date.now() / 1000),
+        msg: `Command queued to MT5 EA (reload updated EA in MT5 if no response).`,
+      });
+    }
+  } catch (_) {
+    showToast({
+      type: "SELL",
+      symbol: targetSymbol,
+      time: nowSec,
+      msg: "Server unreachable. Run start_signal_app_v2.bat",
+    });
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = origText;
+    }
+  }
+}
+
+document.getElementById("btnManualSt5Sl")?.addEventListener("click", (e) => {
+  triggerManualStSl("5m", "ALL", e.currentTarget);
+});
+document.getElementById("btnManualSt15Sl")?.addEventListener("click", (e) => {
+  triggerManualStSl("15m", "ALL", e.currentTarget);
+});
+document.getElementById("btnCardManualSt5Sl")?.addEventListener("click", (e) => {
+  triggerManualStSl("5m", activeSymbol, e.currentTarget);
+});
+document.getElementById("btnCardManualSt15Sl")?.addEventListener("click", (e) => {
+  triggerManualStSl("15m", activeSymbol, e.currentTarget);
+});
+
+syncManualAutoSlUi();
+document.getElementById("manualAutoSlSelect")?.addEventListener("change", async (e) => {
+  const mode = e.currentTarget.value;
+  mt5Config.manualAutoSl = mode;
+  mt5Config.manualStPeriod = config.stPeriod || 10;
+  mt5Config.manualStMult = config.stMult || 3.0;
+  localStorage.setItem(MT5_STORAGE_KEY, JSON.stringify(mt5Config));
+  syncManualAutoSlUi();
+  try {
+    const res = await fetch("./api/mt5/manual-auto-sl", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode,
+        stPeriod: config.stPeriod || 10,
+        stMult: config.stMult || 3.0,
+      }),
+    });
+    const json = await res.json();
+    if (mode === "off") {
+      showToast({
+        type: "TP1",
+        symbol: "XM MANUAL",
+        time: Math.floor(Date.now() / 1000),
+        msg: "Auto Manual SuperTrend SL turned OFF.",
+      });
+    } else {
+      showToast({
+        type: "BUY",
+        symbol: "XM MANUAL",
+        time: Math.floor(Date.now() / 1000),
+        msg: `Auto Manual SL ON (${mode} SuperTrend) — manual trades will auto-set & trail SL along ${mode} ST!`,
+      });
+      if (json.id) {
+        for (let attempt = 0; attempt < 6; attempt++) {
+          await new Promise((r) => setTimeout(r, 750));
+          const stRes = await fetch("./api/mt5/status", { cache: "no-store" });
+          if (!stRes.ok) continue;
+          const stJson = await stRes.json();
+          const ackLog = (stJson.logs || []).find((l) => l.id === json.id);
+          if (ackLog) {
+            await pollMt5Status();
+            if (ackLog.status === "OK") {
+              showToast({
+                type: "BUY",
+                symbol: ackLog.symbol || "ALL",
+                time: Math.floor(Date.now() / 1000),
+                msg: `[${mode} Auto SL • ${ackLog.status}] ${ackLog.msg}`,
+              });
+            }
+            break;
+          }
+        }
+      }
+    }
+  } catch (_) {}
+});
+
 document.getElementById("btnSettings").addEventListener("click", () => {
   document.getElementById("cfg_stPeriod").value = config.stPeriod;
   document.getElementById("cfg_stMult").value = config.stMult;
@@ -1253,6 +1568,7 @@ document.getElementById("btnSaveSettings").addEventListener("click", () => {
     }
   }
   mt5Config = {
+    ...mt5Config,
     enabled: document.getElementById("cfg_mt5Enabled").checked,
     maxRiskUsd: parseFloat(document.getElementById("cfg_mt5Risk").value) || config.maxLossUsd || 6.0,
     maxSpreadPctOfSl: parseFloat(document.getElementById("cfg_mt5MaxSpread").value) || 20,
@@ -1261,6 +1577,8 @@ document.getElementById("btnSaveSettings").addEventListener("click", () => {
     tradeTrail: document.getElementById("cfg_mt5Trail").checked,
     tradeClose: document.getElementById("cfg_mt5Close").checked,
     perCoinPresets: document.getElementById("cfg_mt5PerCoin").checked,
+    manualStPeriod: config.stPeriod || 10,
+    manualStMult: config.stMult || 3.0,
   };
   localStorage.setItem(MT5_STORAGE_KEY, JSON.stringify(mt5Config));
   fetch("./api/mt5/config", {
@@ -1363,10 +1681,10 @@ function buildReportData() {
           exitTime: null,
           durationMin,
           entry: st.activeEntry,
-          exit: r.lastPrice,
+          exit: st.markPrice ?? r.lastPrice,
           qty: st.activeQty,
           notionalUsd: st.notionalUsd || 0,
-          fee: (st.activeEntry + r.lastPrice) * st.activeQty * ((lastData?.[sym]?.source === "XM_MT5" ? 0 : config.feePct) / 200),
+          fee: (st.activeEntry + (st.markPrice ?? r.lastPrice)) * st.activeQty * ((lastData?.[sym]?.source === "XM_MT5" ? 0 : config.feePct) / 200),
           pctMove: st.openPnlPct ?? 0,
           rMult: st.openR ?? 0,
           reason: st.beHit ? "OPEN (BE+)" : "OPEN",

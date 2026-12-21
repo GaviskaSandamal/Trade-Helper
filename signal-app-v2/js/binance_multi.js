@@ -88,6 +88,8 @@ export class MultiCoinBinanceFeed {
                 htfCandles: Array.isArray(json.htfCandles) ? json.htfCandles : [],
                 source: "XM_MT5",
                 xmSymbol: json.xmSymbol || sym,
+                quote: json.quote || null,
+                position: json.position || null,
               };
               return;
             }

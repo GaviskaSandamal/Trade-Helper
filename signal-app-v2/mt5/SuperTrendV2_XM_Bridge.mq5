@@ -22,8 +22,11 @@ input double FallbackMaxSpreadPct = 20.0;                    // Max XM spread % 
 input int    SlippagePoints       = 30;                      // Max slippage in points
 
 CTrade trade;
-string g_lastStatus = "Waiting for V2 server...";
-int    g_pollCount  = 0;
+string g_lastStatus     = "Waiting for V2 server...";
+int    g_pollCount      = 0;
+string g_manualAutoTf   = "off"; // "off" | "5m" | "15m"
+int    g_manualStPeriod = 10;
+double g_manualStMult   = 3.0;
 
 //+------------------------------------------------------------------+
 //| URL-encode helper for ACK messages                               |
@@ -150,6 +153,8 @@ void PushMt5Candles(string appSym, string tfStr, string mode) {
    }
 
    int digits = (int)SymbolInfoInteger(xmSym, SYMBOL_DIGITS);
+   double liveBid = SymbolInfoDouble(xmSym, SYMBOL_BID);
+   double liveAsk = SymbolInfoDouble(xmSym, SYMBOL_ASK);
    string csv = "";
    StringReserve(csv, copied * 64);
    for(int i = 0; i < copied; i++) {
@@ -167,7 +172,9 @@ void PushMt5Candles(string appSym, string tfStr, string mode) {
    string url = BridgeUrl + "/api/mt5/candles?symbol=" + UrlEncode(appSym)
               + "&tf=" + UrlEncode(tfStr)
               + "&xmSym=" + UrlEncode(xmSym)
-              + "&mode=" + UrlEncode(mode);
+              + "&mode=" + UrlEncode(mode)
+              + "&bid=" + DoubleToString(liveBid, digits)
+              + "&ask=" + DoubleToString(liveAsk, digits);
    int timeoutMs = (mode == "full") ? 10000 : 4000;
    int code = WebRequest("POST", url, "Content-Type: text/plain; charset=utf-8\r\n", timeoutMs, post, result, resHeaders);
    if(code == 200 && mode == "full") {
@@ -239,6 +246,236 @@ double CalcSafeLot(string xmSym, double entryPx, double slPx, double riskUsd) {
 }
 
 //+------------------------------------------------------------------+
+//| Calculate exact KivancOzbilgic SuperTrend (hl2, RMA ATR) on TF   |
+//+------------------------------------------------------------------+
+bool CalcSuperTrendTf(string xmSym, ENUM_TIMEFRAMES tf, int period, double mult, int &outTrend, double &outLine, bool closedBarOnly = false) {
+   outTrend = 0;
+   outLine  = 0.0;
+   if(period < 2) period = 10;
+   if(mult <= 0.0) mult = 3.0;
+
+   SymbolSelect(xmSym, true);
+   MqlRates rates[];
+   ArraySetAsSeries(rates, false);
+   int copied = CopyRates(xmSym, tf, 0, 500, rates);
+   if(copied < period + 5) {
+      Sleep(250);
+      copied = CopyRates(xmSym, tf, 0, 500, rates);
+   }
+   if(copied < period + 5) return false;
+
+   int endIdx = closedBarOnly ? (copied - 2) : (copied - 1);
+   if(endIdx < period) return false;
+
+   double tr[];
+   ArrayResize(tr, copied);
+   tr[0] = rates[0].high - rates[0].low;
+   for(int i = 1; i <= endIdx; i++) {
+      double hl = rates[i].high - rates[i].low;
+      double hc = MathAbs(rates[i].high - rates[i - 1].close);
+      double lc = MathAbs(rates[i].low  - rates[i - 1].close);
+      tr[i] = MathMax(hl, MathMax(hc, lc));
+   }
+
+   double atr = 0.0;
+   for(int i = 0; i < period; i++) atr += tr[i];
+   atr /= (double)period;
+
+   double prevUp = 0.0, prevDn = 0.0;
+   int trend = 1;
+   bool hasPrev = false;
+
+   for(int i = period - 1; i <= endIdx; i++) {
+      if(i >= period) {
+         atr = (atr * (period - 1) + tr[i]) / (double)period;
+      }
+      double src = (rates[i].high + rates[i].low) / 2.0;
+      double u = src - mult * atr;
+      double d = src + mult * atr;
+      if(hasPrev) {
+         if(rates[i - 1].close > prevUp) u = MathMax(u, prevUp);
+         if(rates[i - 1].close < prevDn) d = MathMin(d, prevDn);
+         if(trend == -1 && rates[i].close > prevDn) trend = 1;
+         else if(trend == 1 && rates[i].close < prevUp) trend = -1;
+      }
+      prevUp = u;
+      prevDn = d;
+      hasPrev = true;
+   }
+
+   outTrend = trend;
+   outLine  = (trend == 1) ? prevUp : prevDn;
+   return (outLine > 0.0);
+}
+
+//+------------------------------------------------------------------+
+//| Set/tighten SL of open manual trades to 5m or 15m SuperTrend     |
+//+------------------------------------------------------------------+
+void ApplyManualStSl(string id, string actionName, string targetAppSym, ENUM_TIMEFRAMES tf, string tfLbl, int stPeriod, double stMult, bool isAutoMode = false) {
+   long accMode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
+   if(accMode == ACCOUNT_TRADE_MODE_REAL && !AllowRealAccount) {
+      if(!isAutoMode) SendAck(id, actionName, targetAppSym, "BLOCKED", "0", "0", "Real account blocked (AllowRealAccount=false)");
+      return;
+   }
+
+   string wantXm = "";
+   if(targetAppSym != "" && targetAppSym != "ALL") {
+      wantXm = ResolveXmSymbol(targetAppSym, false);
+   }
+
+   int manualFound = 0;
+   int updatedCount = 0;
+   int errCount = 0;
+   string details = "";
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--) {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      // Only target manually placed trades (non-EA magic)
+      if(PositionGetInteger(POSITION_MAGIC) == MagicNumber) continue;
+
+      string posSym = PositionGetString(POSITION_SYMBOL);
+      if(targetAppSym != "" && targetAppSym != "ALL") {
+         if(wantXm != "" && posSym != wantXm) continue;
+         if(wantXm == "" && posSym != targetAppSym) continue;
+      }
+
+      long posType = PositionGetInteger(POSITION_TYPE);
+      if(posType != POSITION_TYPE_BUY && posType != POSITION_TYPE_SELL) continue;
+      manualFound++;
+
+      bool isBuy   = (posType == POSITION_TYPE_BUY);
+      double curSL = PositionGetDouble(POSITION_SL);
+      double curTP = PositionGetDouble(POSITION_TP);
+      int digits   = (int)SymbolInfoInteger(posSym, SYMBOL_DIGITS);
+      double point = SymbolInfoDouble(posSym, SYMBOL_POINT);
+      double bid   = SymbolInfoDouble(posSym, SYMBOL_BID);
+      double ask   = SymbolInfoDouble(posSym, SYMBOL_ASK);
+      double spread = MathMax(0.0, ask - bid);
+      double stopsDist = SymbolInfoInteger(posSym, SYMBOL_TRADE_STOPS_LEVEL) * point;
+
+      int stTrend = 0;
+      double stLine = 0.0;
+      // Auto-trail uses confirmed closed bars so intra-bar spikes/spread jitter never prematurely choke trades
+      if(!CalcSuperTrendTf(posSym, tf, stPeriod, stMult, stTrend, stLine, isAutoMode)) {
+         if(!isAutoMode) {
+            if(details != "") details += "; ";
+            details += posSym + " " + tfLbl + " bars loading (click again)";
+         }
+         continue;
+      }
+
+      if(isBuy && stTrend != 1) {
+         if(!isAutoMode) {
+            if(details != "") details += "; ";
+            details += posSym + " BUY skipped (" + tfLbl + " ST is DOWN @ " + DoubleToString(stLine, digits) + ")";
+         }
+         continue;
+      }
+      if(!isBuy && stTrend != -1) {
+         if(!isAutoMode) {
+            if(details != "") details += "; ";
+            details += posSym + " SELL skipped (" + tfLbl + " ST is UP @ " + DoubleToString(stLine, digits) + ")";
+         }
+         continue;
+      }
+
+      // SELL SL triggers on Ask (Bid + spread), while chart ST line is Bid-based
+      double newSL = isBuy
+         ? NormalizeDouble(stLine, digits)
+         : NormalizeDouble(stLine + spread, digits);
+
+      if(isBuy && newSL >= bid - stopsDist) {
+         if(!isAutoMode) {
+            if(details != "") details += "; ";
+            details += posSym + " BUY " + tfLbl + " ST too close to Bid";
+         }
+         continue;
+      }
+      if(!isBuy && newSL <= ask + stopsDist) {
+         if(!isAutoMode) {
+            if(details != "") details += "; ";
+            details += posSym + " SELL " + tfLbl + " ST too close to Ask";
+         }
+         continue;
+      }
+
+      // Rule: Set if NO manual SL (curSL <= 0) OR ST SL gives smaller loss (higher SL for BUY, lower SL for SELL)
+      if(curSL > 0.0) {
+         double minStep = isAutoMode ? MathMax(point * 10.0, bid * 0.0003) : point;
+         if(MathAbs(newSL - curSL) <= minStep) {
+            if(!isAutoMode) {
+               if(details != "") details += "; ";
+               details += posSym + " SL already @ " + tfLbl + " ST (" + DoubleToString(curSL, digits) + ")";
+            }
+            continue;
+         }
+         if(isBuy && newSL < curSL + minStep) {
+            if(!isAutoMode) {
+               if(details != "") details += "; ";
+               details += posSym + " kept tighter manual SL " + DoubleToString(curSL, digits) + " > " + tfLbl + " ST " + DoubleToString(newSL, digits);
+            }
+            continue;
+         }
+         if(!isBuy && newSL > curSL - minStep) {
+            if(!isAutoMode) {
+               if(details != "") details += "; ";
+               details += posSym + " kept tighter manual SL " + DoubleToString(curSL, digits) + " < " + tfLbl + " ST " + DoubleToString(newSL, digits);
+            }
+            continue;
+         }
+      }
+
+      if(trade.PositionModify(ticket, newSL, curTP)) {
+         updatedCount++;
+         if(details != "") details += "; ";
+         details += posSym + " #" + IntegerToString((long)ticket) + " SL -> " + DoubleToString(newSL, digits) + " (" + tfLbl + " ST)";
+      } else {
+         errCount++;
+         if(!isAutoMode) {
+            if(details != "") details += "; ";
+            details += posSym + " #" + IntegerToString((long)ticket) + " fail: " + trade.ResultRetcodeDescription();
+         }
+      }
+   }
+
+   if(isAutoMode) {
+      if(updatedCount > 0) {
+         SendAck("auto-manst-" + IntegerToString((long)TimeCurrent()) + "-" + IntegerToString(g_pollCount),
+                 "AUTO_MANUAL_ST_SL", "ALL", "OK", IntegerToString(updatedCount), "0", details);
+      }
+      return;
+   }
+
+   string ackSym = (targetAppSym == "" ? "ALL" : targetAppSym);
+   if(manualFound == 0) {
+      SendAck(id, actionName, ackSym, "SKIP", "0", "0", "No open manual XM trades found");
+   } else if(updatedCount > 0) {
+      SendAck(id, actionName, ackSym, "OK", IntegerToString(updatedCount), "0", details);
+   } else if(errCount > 0) {
+      SendAck(id, actionName, ackSym, "ERROR", "0", "0", details);
+   } else {
+      SendAck(id, actionName, ackSym, "SKIP", "0", "0", details);
+   }
+}
+
+void RunAutoManualTrailIfEnabled() {
+   if(g_manualAutoTf != "5m" && g_manualAutoTf != "15m") return;
+   if(g_pollCount % 2 != 0) return; // Check every ~4 seconds
+   bool hasManual = false;
+   for(int i = PositionsTotal() - 1; i >= 0; i--) {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket > 0 && PositionGetInteger(POSITION_MAGIC) != MagicNumber) {
+         hasManual = true;
+         break;
+      }
+   }
+   if(!hasManual) return;
+   bool is5m = (g_manualAutoTf == "5m");
+   ApplyManualStSl("auto", "AUTO_MANUAL_ST_SL", "ALL", is5m ? PERIOD_M5 : PERIOD_M15, is5m ? "5m" : "15m", g_manualStPeriod, g_manualStMult, true);
+}
+
+//+------------------------------------------------------------------+
 //| Execute a single command from V2                                 |
 //+------------------------------------------------------------------+
 void ProcessCommand(string line) {
@@ -259,6 +496,14 @@ void ProcessCommand(string line) {
    long accMode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
    if(accMode == ACCOUNT_TRADE_MODE_REAL && !AllowRealAccount) {
       SendAck(id, action, binSym, "BLOCKED", "0", "0", "Real account blocked (AllowRealAccount=false)");
+      return;
+   }
+
+   if(action == "MANUAL_ST5_SL" || action == "MANUAL_ST15_SL") {
+      int stPeriod = (int)MathRound(slPx);
+      double stMult = tpPx;
+      bool is5m = (action == "MANUAL_ST5_SL");
+      ApplyManualStSl(id, action, binSym, is5m ? PERIOD_M5 : PERIOD_M15, is5m ? "5m" : "15m", stPeriod, stMult);
       return;
    }
 
@@ -379,8 +624,9 @@ void ProcessCommand(string line) {
          : trade.Sell(lots, xmSym, 0.0, normSL, normTP, "STv2 SELL");
 
       if(ok) {
+         double fillPx = (trade.ResultPrice() > 0) ? trade.ResultPrice() : entryPx;
          SendAck(id, action, xmSym, "OK", DoubleToString(lots, 2), DoubleToString(spreadPctOfSl, 1),
-                 "Opened #" + IntegerToString(trade.ResultOrder()) + " @ " + DoubleToString(entryPx, digits)
+                 "Opened #" + IntegerToString(trade.ResultOrder()) + " @ " + DoubleToString(fillPx, digits)
                  + " SL=" + DoubleToString(normSL, digits) + " (Sprd " + DoubleToString(spreadPctOfSl, 1) + "%)");
       } else {
          SendAck(id, action, xmSym, "ERROR", DoubleToString(lots, 2), DoubleToString(spreadPctOfSl, 1),
@@ -408,14 +654,111 @@ void OnDeinit(const int reason) {
 
 void UpdateHud() {
    string modeStr = (AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_DEMO) ? "DEMO" : "REAL";
+   string autoManStr = (g_manualAutoTf == "5m" || g_manualAutoTf == "15m") ? (g_manualAutoTf + " SuperTrend (ON)") : "OFF";
    Comment(
       "=== SuperTrend Pro v2 <-> XM MT5 Bridge ===\n",
       "Account : ", AccountInfoInteger(ACCOUNT_LOGIN), " (", modeStr, ")\n",
       "Balance : $", DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2),
       " | Equity: $", DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY), 2), "\n",
       "Server  : ", BridgeUrl, " | Polls: ", g_pollCount, "\n",
+      "Manual Auto-SL : ", autoManStr, "\n",
       "Status  : ", g_lastStatus
    );
+}
+
+//+------------------------------------------------------------------+
+//| Build live Bid/Ask quotes & open XM positions telemetry          |
+//+------------------------------------------------------------------+
+string MapXmSymbolToApp(string posXmSym, string &appSyms[], string &xmSyms[], int count) {
+   for(int i = 0; i < count; i++) {
+      if(xmSyms[i] != "" && posXmSym == xmSyms[i]) return appSyms[i];
+   }
+   string up = posXmSym;
+   StringToUpper(up);
+   if(StringFind(up, "GOLD") == 0 || StringFind(up, "XAUUSD") == 0) return "GOLD";
+   if(StringFind(up, "US500") == 0 || StringFind(up, "SPX500") == 0 || StringFind(up, "SP500") == 0) return "US500";
+   if(StringFind(up, "BTCUSD") == 0) return "BTCUSDT";
+   if(StringFind(up, "ETHUSD") == 0) return "ETHUSDT";
+   if(StringFind(up, "SOLUSD") == 0) return "SOLUSDT";
+   if(StringFind(up, "BNBUSD") == 0) return "BNBUSDT";
+   if(StringFind(up, "XRPUSD") == 0) return "XRPUSDT";
+   if(StringFind(up, "DOGEUSD") == 0) return "DOGEUSDT";
+   return "";
+}
+
+double CalcPositionCommission(long posIdentifier) {
+   if(posIdentifier <= 0) return 0.0;
+   if(!HistorySelectByPosition(posIdentifier)) return 0.0;
+   double comm = 0.0;
+   int deals = HistoryDealsTotal();
+   for(int d = 0; d < deals; d++) {
+      ulong dt = HistoryDealGetTicket(d);
+      if(dt > 0) comm += HistoryDealGetDouble(dt, DEAL_COMMISSION);
+   }
+   return comm;
+}
+
+string BuildLiveTelemetryPayload() {
+   string appSyms[8] = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "GOLD", "US500"};
+   string xmSyms[8];
+   string out = "";
+
+   for(int i = 0; i < 8; i++) {
+      xmSyms[i] = ResolveXmSymbol(appSyms[i], false);
+      if(xmSyms[i] == "") continue;
+      double bid = SymbolInfoDouble(xmSyms[i], SYMBOL_BID);
+      double ask = SymbolInfoDouble(xmSyms[i], SYMBOL_ASK);
+      if(bid <= 0 || ask <= 0) continue;
+      int digits = (int)SymbolInfoInteger(xmSyms[i], SYMBOL_DIGITS);
+      double cs  = SymbolInfoDouble(xmSyms[i], SYMBOL_TRADE_CONTRACT_SIZE);
+      double ts  = SymbolInfoDouble(xmSyms[i], SYMBOL_TRADE_TICK_SIZE);
+      double tv  = SymbolInfoDouble(xmSyms[i], SYMBOL_TRADE_TICK_VALUE);
+      out += "QUOTE|" + appSyms[i] + "|" + xmSyms[i]
+           + "|" + DoubleToString(bid, digits)
+           + "|" + DoubleToString(ask, digits)
+           + "|" + DoubleToString(cs, 4)
+           + "|" + DoubleToString(ts, 8)
+           + "|" + DoubleToString(tv, 8) + "\n";
+   }
+
+   int totalPos = PositionsTotal();
+   for(int i = 0; i < totalPos; i++) {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      long pType = PositionGetInteger(POSITION_TYPE);
+      if(pType != POSITION_TYPE_BUY && pType != POSITION_TYPE_SELL) continue;
+      string posXmSym = PositionGetString(POSITION_SYMBOL);
+      string appSym = MapXmSymbolToApp(posXmSym, appSyms, xmSyms, 8);
+      if(appSym == "") continue;
+
+      int pDigits     = (int)SymbolInfoInteger(posXmSym, SYMBOL_DIGITS);
+      string sideStr  = (pType == POSITION_TYPE_BUY) ? "BUY" : "SELL";
+      double lots     = PositionGetDouble(POSITION_VOLUME);
+      double openPx   = PositionGetDouble(POSITION_PRICE_OPEN);
+      double curPx    = PositionGetDouble(POSITION_PRICE_CURRENT);
+      double sl       = PositionGetDouble(POSITION_SL);
+      double tp       = PositionGetDouble(POSITION_TP);
+      double profit   = PositionGetDouble(POSITION_PROFIT);
+      double swap     = PositionGetDouble(POSITION_SWAP);
+      double comm     = CalcPositionCommission(PositionGetInteger(POSITION_IDENTIFIER));
+      long openTime   = PositionGetInteger(POSITION_TIME);
+      long magic      = PositionGetInteger(POSITION_MAGIC);
+
+      out += "POS|" + appSym + "|" + posXmSym
+           + "|" + IntegerToString((long)ticket)
+           + "|" + sideStr
+           + "|" + DoubleToString(lots, 4)
+           + "|" + DoubleToString(openPx, pDigits)
+           + "|" + DoubleToString(curPx, pDigits)
+           + "|" + DoubleToString(sl, pDigits)
+           + "|" + DoubleToString(tp, pDigits)
+           + "|" + DoubleToString(profit, 2)
+           + "|" + DoubleToString(swap, 2)
+           + "|" + DoubleToString(comm, 2)
+           + "|" + IntegerToString(openTime)
+           + "|" + IntegerToString(magic) + "\n";
+   }
+   return out;
 }
 
 //+------------------------------------------------------------------+
@@ -429,9 +772,13 @@ void OnTimer() {
               + "&equity=" + DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY), 2)
               + "&server=" + UrlEncode(AccountInfoString(ACCOUNT_SERVER));
 
+   string telemetry = BuildLiveTelemetryPayload();
    char post[], result[];
+   if(StringLen(telemetry) > 0) {
+      StringToCharArray(telemetry, post, 0, StringLen(telemetry), CP_UTF8);
+   }
    string headers;
-   int res = WebRequest("GET", url, "", 3000, post, result, headers);
+   int res = WebRequest("POST", url, "Content-Type: text/plain; charset=utf-8\r\n", 3000, post, result, headers);
    if(res == -1) {
       int err = GetLastError();
       if(err == 4014) {
@@ -449,6 +796,7 @@ void OnTimer() {
       if(StringFind(g_lastStatus, "Cannot reach") >= 0 || StringFind(g_lastStatus, "Waiting") >= 0 || StringFind(g_lastStatus, "Allow WebRequest") >= 0) {
          g_lastStatus = "CONNECTED (Listening for V2 signals...)";
       }
+      RunAutoManualTrailIfEnabled();
       UpdateHud();
       return;
    }
@@ -459,7 +807,14 @@ void OnTimer() {
       StringTrimRight(lines[i]);
       StringTrimLeft(lines[i]);
       if(StringLen(lines[i]) == 0) continue;
-      if(StringFind(lines[i], "SYNC|") == 0) {
+      if(StringFind(lines[i], "MANUAL_CFG|") == 0) {
+         string mp[];
+         if(StringSplit(lines[i], '|', mp) >= 4) {
+            g_manualAutoTf   = mp[1];
+            g_manualStPeriod = MathMax(2, (int)StringToInteger(mp[2]));
+            g_manualStMult   = MathMax(0.5, StringToDouble(mp[3]));
+         }
+      } else if(StringFind(lines[i], "SYNC|") == 0) {
          string sp[];
          if(StringSplit(lines[i], '|', sp) >= 4) {
             PushMt5Candles(sp[1], sp[2], sp[3]);
@@ -468,6 +823,7 @@ void OnTimer() {
          ProcessCommand(lines[i]);
       }
    }
+   RunAutoManualTrailIfEnabled();
    UpdateHud();
 }
 //+------------------------------------------------------------------+

@@ -240,24 +240,45 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
     const cs = Number(cfg.xmContractSizes[cfg.symbol]);
     return Number.isFinite(cs) && cs > 0 ? cs : (DEFAULT_XM_CONTRACT_SIZES[cfg.symbol] || 1);
   })();
+  const pointValuePerLot = (() => {
+    const pv = Number(cfg.pointValuePerLot);
+    return Number.isFinite(pv) && pv > 0 ? pv : contractSize;
+  })();
+  const isMt5Feed = Boolean(cfg.isMt5Feed);
   const coinSpreadPct = (() => {
-    if (!cfg.useXmSpreadGuard) return 0;
+    if (!cfg.useXmSpreadGuard && !isMt5Feed) return 0;
     const sp = Number(cfg.xmSpreadPct[cfg.symbol]);
     return Number.isFinite(sp) && sp >= 0 ? sp : (DEFAULT_XM_SPREAD_PCT[cfg.symbol] || 0.2);
   })();
   const effCostPct = cfg.useXmSpreadGuard ? Math.max(cfg.feePct, coinSpreadPct) : cfg.feePct;
-  const getOrderSizing = (entryPrice, slPrice = null) => {
+  const getSpreadAt = (bidPx) => {
+    if (!isMt5Feed || !(bidPx > 0)) return 0;
+    if (Number(cfg.liveSpreadAbs) >= 0 && Number(cfg.liveBid) > 0) {
+      return Number(cfg.liveSpreadAbs) * (bidPx / Number(cfg.liveBid));
+    }
+    return bidPx * (coinSpreadPct / 100);
+  };
+  const getOrderSizing = (bidEntryPx, bidSlPx = null, dir = 1) => {
     if (cfg.sizingMode === "risk") {
-      if (!entryPrice || !slPrice || contractSize <= 0) return { qty: 0, lots: 0 };
-      const slDist = Math.abs(entryPrice - slPrice);
-      const unitRisk = slDist + (entryPrice + slPrice) * (effCostPct / 200);
+      if (!bidEntryPx || !bidSlPx || contractSize <= 0 || pointValuePerLot <= 0) return { qty: 0, lots: 0 };
+      const rawSlDist = Math.abs(bidEntryPx - bidSlPx);
+      if (rawSlDist <= 0) return { qty: 0, lots: 0 };
+      if (isMt5Feed) {
+        const trueSlDist = rawSlDist + getSpreadAt(bidEntryPx);
+        if (trueSlDist <= 0) return { qty: 0, lots: 0 };
+        const rawLots = (Number(cfg.maxLossUsd) || 0) / (trueSlDist * pointValuePerLot);
+        const lots = Math.floor(rawLots * 100) / 100;
+        return { qty: lots * contractSize, lots };
+      }
+      const unitRisk = rawSlDist + (bidEntryPx + bidSlPx) * (effCostPct / 200);
       if (unitRisk <= 0) return { qty: 0, lots: 0 };
       const rawLots = (Number(cfg.maxLossUsd) || 0) / (unitRisk * contractSize);
       const lots = Math.floor(rawLots * 100) / 100; // XM 0.01 lot step, strictly <= maxLossUsd incl. XM spread
       return { qty: lots * contractSize, lots };
     }
     if (cfg.sizingMode === "usd") {
-      const qty = entryPrice > 0 ? (Number(cfg.positionSizeUsd) || 0) / entryPrice : 0;
+      const fillPx = isMt5Feed && dir === 1 ? bidEntryPx + getSpreadAt(bidEntryPx) : bidEntryPx;
+      const qty = fillPx > 0 ? (Number(cfg.positionSizeUsd) || 0) / fillPx : 0;
       return { qty, lots: contractSize > 0 ? qty / contractSize : qty };
     }
     const lots = Number(cfg.coinLots[cfg.symbol]);
@@ -333,11 +354,15 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
   const trades = [];
   const markers = [];
 
-  const closePosition = (exitPrice, exitTime, reason) => {
+  const closePosition = (exitBidPrice, exitTime, reason) => {
     const dirName = posDir === 1 ? "BUY" : "SELL";
     const srcTag = activeSource === "LIQ" ? "LIQ " : "";
-    const gross = posDir === 1 ? (exitPrice - activeEntry) * activeQty : (activeEntry - exitPrice) * activeQty;
-    const fee = (activeEntry + exitPrice) * activeQty * (effCostPct / 200);
+    // On XM MT5: BUY enters at Ask & exits at Bid; SELL enters at Bid & exits at Ask (spread already in fill prices)
+    const exitPrice = isMt5Feed && posDir === -1 ? exitBidPrice + getSpreadAt(exitBidPrice) : exitBidPrice;
+    const gross = isMt5Feed
+      ? (posDir === 1 ? (exitPrice - activeEntry) : (activeEntry - exitPrice)) * activeLots * pointValuePerLot
+      : posDir === 1 ? (exitPrice - activeEntry) * activeQty : (activeEntry - exitPrice) * activeQty;
+    const fee = isMt5Feed ? 0 : (activeEntry + exitPrice) * activeQty * (effCostPct / 200);
     const netPnl = gross - fee;
     const pctMove = ((posDir === 1 ? exitPrice - activeEntry : activeEntry - exitPrice) / activeEntry) * 100;
     const rMult = activeRiskUsd > 0 ? netPnl / activeRiskUsd : 0;
@@ -464,16 +489,20 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
       } else if (tpHit) {
         closePosition(activeTP, c.time, `LIQ TP (${liqTpR}R)`);
       } else {
-        // Auto BE+ at 1.0R
+        // Auto BE+ at 1.0R (accounting for XM Bid/Ask spread so BE+ locks real profit on XM)
         if (cfg.useBe && !beHit && activeSlDist > 0) {
-          const trig = posDir === 1 ? activeEntry + activeSlDist * cfg.beTriggerR : activeEntry - activeSlDist * cfg.beTriggerR;
+          const barSprd = isMt5Feed ? getSpreadAt(c.close) : 0;
+          const trig = posDir === 1
+            ? activeEntry + activeSlDist * cfg.beTriggerR
+            : (activeEntry - barSprd) - activeSlDist * cfg.beTriggerR;
           if ((posDir === 1 && c.high >= trig) || (posDir === -1 && c.low <= trig)) {
-            beHit = true;
-            const feeBuf = cfg.feePct / 100 + 0.0001;
+            const feeBuf = isMt5Feed ? 0.0001 : (cfg.feePct / 100 + 0.0001);
             const beSl = posDir === 1
               ? activeEntry * (1 + feeBuf) + activeSlDist * cfg.beLockR
-              : activeEntry * (1 - feeBuf) - activeSlDist * cfg.beLockR;
-            if ((posDir === 1 && beSl > activeSL) || (posDir === -1 && beSl < activeSL)) {
+              : (activeEntry - barSprd) * (1 - feeBuf) - activeSlDist * cfg.beLockR;
+            const validSideOfClose = posDir === 1 ? beSl < c.close : beSl > c.close;
+            if (validSideOfClose && ((posDir === 1 && beSl > activeSL) || (posDir === -1 && beSl < activeSL))) {
+              beHit = true;
               activeSL = beSl;
               slTrailed = true;
               markers.push({ time: c.time, position: posDir === 1 ? "belowBar" : "aboveBar", color: "#84cc16", shape: "circle", text: "BE+" });
@@ -564,31 +593,39 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
           return false;
         }
       }
-      const candSlDist = dir === 1 ? candEntry - candSL : candSL - candEntry;
-      if (candSlDist <= 0) return false;
+      const rawBidSlDist = dir === 1 ? candEntry - candSL : candSL - candEntry;
+      if (rawBidSlDist <= 0) return false;
+      const barSpread = isMt5Feed ? getSpreadAt(candEntry) : 0;
+      const fillEntry = isMt5Feed && dir === 1 ? candEntry + barSpread : candEntry;
+      const candSlDist = isMt5Feed ? (rawBidSlDist + barSpread) : rawBidSlDist;
       // XM Real Spread Guard: skip if XM spread exceeds maxSpreadPctOfSl % of SL distance
-      if (cfg.useXmSpreadGuard && coinSpreadPct > 0) {
-        const slPct = (candSlDist / candEntry) * 100;
-        const spreadShare = slPct > 0 ? (coinSpreadPct / slPct) * 100 : 999;
+      if (cfg.useXmSpreadGuard && (coinSpreadPct > 0 || barSpread > 0)) {
+        const spreadShare = isMt5Feed
+          ? ((barSpread / (dir === 1 ? candSlDist : rawBidSlDist)) * 100)
+          : ((coinSpreadPct / ((rawBidSlDist / candEntry) * 100)) * 100);
         if (spreadShare > (Number(cfg.maxSpreadPctOfSl) || 20)) {
           skippedSignals++;
           return false;
         }
       }
-      const { qty: candQty, lots: candLots } = getOrderSizing(candEntry, candSL);
+      const { qty: candQty, lots: candLots } = getOrderSizing(candEntry, candSL, dir);
       if (candQty <= 0) {
         skippedSignals++;
         return false;
       }
-      const candSlLoss = candSlDist * candQty + (candEntry + candSL) * candQty * (effCostPct / 200);
+      const candSlLoss = isMt5Feed
+        ? candSlDist * candLots * pointValuePerLot
+        : candSlDist * candQty + (candEntry + candSL) * candQty * (effCostPct / 200);
       if (candSlLoss > cfg.maxLossUsd) {
         skippedSignals++;
         return false;
       }
       activeSource = source;
-      activeEntry = candEntry;
+      activeEntry = fillEntry;
       activeSL = candSL;
-      activeTP = source === "LIQ" && liqTpR > 0 ? (dir === 1 ? candEntry + candSlDist * liqTpR : candEntry - candSlDist * liqTpR) : null;
+      activeTP = source === "LIQ" && liqTpR > 0
+        ? (dir === 1 ? fillEntry + candSlDist * liqTpR : (candEntry - barSpread) - candSlDist * liqTpR)
+        : null;
       activeSlDist = candSlDist;
       activeQty = candQty;
       activeLots = candLots;
@@ -689,28 +726,48 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
 
   const lastIdx = n - 1;
   const lastPrice = candles[lastIdx].close;
+  const curBid = isMt5Feed && Number(cfg.liveBid) > 0 ? Number(cfg.liveBid) : lastPrice;
+  const curAsk = isMt5Feed
+    ? (Number(cfg.liveAsk) >= curBid ? Number(cfg.liveAsk) : curBid + getSpreadAt(curBid))
+    : lastPrice;
+  const curSpread = Math.max(0, curAsk - curBid);
   const lastTrend = st.trend[lastIdx];
   const lastStLine = lastTrend === 1 ? st.up[lastIdx] : st.dn[lastIdx];
   const lastEma = ema200[lastIdx];
   const lastHtfTrend = getHtfTrendAt(candles[lastIdx].time);
 
-  // Live Open Trade Profit Metrics
+  // Live Open Trade Profit Metrics (XM-exact: BUY marks at Bid, SELL marks at Ask)
   let openPnl = null;
   let openPnlPct = null;
   let openR = null;
   let lockedPnl = null;
   let notionalUsd = null;
+  let markPrice = lastPrice;
+  let displaySL = activeSL;
   if (posDir !== 0 && activeEntry && activeQty) {
-    const gross = (posDir === 1 ? lastPrice - activeEntry : activeEntry - lastPrice) * activeQty;
-    const fee = (activeEntry + lastPrice) * activeQty * (cfg.feePct / 200);
-    openPnl = gross - fee;
-    openPnlPct = ((posDir === 1 ? lastPrice - activeEntry : activeEntry - lastPrice) / activeEntry) * 100;
-    openR = activeRiskUsd > 0 ? openPnl / activeRiskUsd : 0;
-    notionalUsd = activeEntry * activeQty;
-    if (activeSL !== null) {
-      const slGross = (posDir === 1 ? activeSL - activeEntry : activeEntry - activeSL) * activeQty;
-      const slFee = (activeEntry + activeSL) * activeQty * (cfg.feePct / 200);
-      lockedPnl = slGross - slFee;
+    if (isMt5Feed) {
+      markPrice = posDir === 1 ? curBid : curAsk;
+      openPnl = (posDir === 1 ? markPrice - activeEntry : activeEntry - markPrice) * activeLots * pointValuePerLot;
+      openPnlPct = ((posDir === 1 ? markPrice - activeEntry : activeEntry - markPrice) / activeEntry) * 100;
+      openR = activeRiskUsd > 0 ? openPnl / activeRiskUsd : 0;
+      notionalUsd = activeEntry * activeQty;
+      if (activeSL !== null) {
+        displaySL = posDir === -1 ? activeSL + curSpread : activeSL;
+        lockedPnl = (posDir === 1 ? displaySL - activeEntry : activeEntry - displaySL) * activeLots * pointValuePerLot;
+      }
+    } else {
+      markPrice = lastPrice;
+      const gross = (posDir === 1 ? lastPrice - activeEntry : activeEntry - lastPrice) * activeQty;
+      const fee = (activeEntry + lastPrice) * activeQty * (effCostPct / 200);
+      openPnl = gross - fee;
+      openPnlPct = ((posDir === 1 ? lastPrice - activeEntry : activeEntry - lastPrice) / activeEntry) * 100;
+      openR = activeRiskUsd > 0 ? openPnl / activeRiskUsd : 0;
+      notionalUsd = activeEntry * activeQty;
+      if (activeSL !== null) {
+        const slGross = (posDir === 1 ? activeSL - activeEntry : activeEntry - activeSL) * activeQty;
+        const slFee = (activeEntry + activeSL) * activeQty * (effCostPct / 200);
+        lockedPnl = slGross - slFee;
+      }
     }
   }
 
@@ -724,12 +781,18 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
   const lastCandle = candles[lastIdx];
   const calcCandRisk = (dir, slPx) => {
     if (slPx === null || slPx === undefined) return { risk: null, lots: 0 };
-    const dist = dir === 1 ? lastPrice - slPx : slPx - lastPrice;
+    const dist = dir === 1 ? curBid - slPx : slPx - curBid;
     if (dist <= 0) return { risk: null, lots: 0 };
-    const { qty: liveQty, lots: liveLots } = getOrderSizing(lastPrice, slPx);
+    const { qty: liveQty, lots: liveLots } = getOrderSizing(curBid, slPx, dir);
     if (liveQty <= 0) return { risk: null, lots: 0 };
+    if (isMt5Feed) {
+      return {
+        risk: (dist + curSpread) * liveLots * pointValuePerLot,
+        lots: liveLots,
+      };
+    }
     return {
-      risk: dist * liveQty + (lastPrice + slPx) * liveQty * (effCostPct / 200),
+      risk: dist * liveQty + (curBid + slPx) * liveQty * (effCostPct / 200),
       lots: liveLots,
     };
   };
@@ -884,11 +947,17 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
       activeEntry,
       activeEntryTime,
       activeSL,
+      displaySL,
+      markPrice,
+      liveBid: curBid,
+      liveAsk: curAsk,
+      liveSpread: curSpread,
       activeTP,
       activeSlDist,
       activeQty,
       activeLots,
       contractSize,
+      pointValuePerLot,
       activeRiskUsd,
       notionalUsd,
       openPnl,

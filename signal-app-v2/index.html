@@ -56,6 +56,13 @@
       <button id="btnSound" class="btn">🔊 Sound</button>
       <button id="btnNotify" class="btn">🔔 Alerts</button>
       <button id="btnReport" class="btn">📊 Report</button>
+      <select id="manualAutoSlSelect" class="ctrl-select" aria-label="Auto Trail Manual Trades SL" title="Automatically set &amp; trail SL of all manual XM trades along SuperTrend">
+        <option value="off" selected>🛡️ Auto Manual SL: OFF</option>
+        <option value="5m">🛡️ Auto Manual SL: 5m ST</option>
+        <option value="15m">🛡️ Auto Manual SL: 15m ST</option>
+      </select>
+      <button id="btnManualSt5Sl" class="btn" title="One-click: Set SL of open manual XM trades to 5m SuperTrend line now">⚡ 5m SL</button>
+      <button id="btnManualSt15Sl" class="btn" title="One-click: Set SL of open manual XM trades to 15m SuperTrend line now">⚡ 15m SL</button>
       <button id="btnMt5Status" class="btn" title="XM MT5 Auto-Trade Bridge">🤖 MT5: OFF</button>
       <button id="btnSettings" class="btn">⚙ Settings</button>
       <button id="btnInstall" class="btn btn-primary" style="display:none;">📲 Install</button>
@@ -125,8 +132,8 @@
             </div>
           </div>
           <div class="kv-row">
-            <div><small>Entry Price</small><strong id="ctEntry">-</strong></div>
-            <div><small>Current Price</small><strong id="ctCurrent">-</strong></div>
+            <div><small id="ctEntryLbl">Entry Price</small><strong id="ctEntry">-</strong></div>
+            <div><small id="ctCurrentLbl">Current Price</small><strong id="ctCurrent">-</strong></div>
           </div>
           <div class="kv-row">
             <div><small>Trailing SL</small><strong id="ctSL">-</strong></div>
@@ -135,6 +142,10 @@
           <div class="kv-row" style="margin-bottom:0;">
             <div><small>Position Size</small><strong id="ctSize">-</strong></div>
             <div><small>Opened</small><strong id="ctOpened">-</strong></div>
+          </div>
+          <div id="cardManualStRow" style="display:none; gap:6px; margin-top:9px;">
+            <button type="button" id="btnCardManualSt5Sl" class="btn" style="flex:1; border-color:rgba(34,197,94,0.45); color:#86efac;">🛡️ Manual SL → 5m ST</button>
+            <button type="button" id="btnCardManualSt15Sl" class="btn" style="flex:1; border-color:rgba(6,182,212,0.45); color:#67e8f9;">🛡️ Manual SL → 15m ST</button>
           </div>
         </div>
 
@@ -428,6 +439,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app_v2.js?v=20"></script>
+  <script type="module" src="./js/app_v2.js?v=26"></script>
 </body>
 </html>

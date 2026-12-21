@@ -23,6 +23,9 @@ const DEFAULT_MT5_CONFIG = {
   tradeTrail: true,
   tradeClose: true,
   perCoinPresets: true,
+  manualAutoSl: "off", // "off" | "5m" | "15m"
+  manualStPeriod: 10,
+  manualStMult: 3.0,
   // Paused: "BNBUSDT", "GOLD", "US500"
   allowedSymbols: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"],
 };
@@ -202,6 +205,125 @@ const mt5InFlightCmds = new Map(); // id -> { cmd, retries, sentAt } for CLOSE/M
 const MT5_MAX_RETRIES = 2;
 let mt5LastHeartbeat = 0;
 let mt5AccountInfo = { mode: "", login: "", balance: "", equity: "", server: "" };
+const mt5Quotes = {}; // appSym -> { symbol, xmSymbol, bid, ask, spread, spreadPct, contractSize, tickSize, tickValue, updatedAt }
+let mt5Positions = {}; // appSym -> { symbol, xmSymbol, ticket, dir, lots, openPrice, curPrice, sl, tp, profit, swap, commission, netProfit, openTime, magic, updatedAt }
+
+function updateFormingCandleWithLiveBid(appSym, bid) {
+  if (!(bid > 0)) return;
+  for (const tf of [mt5WantedTfs.tf, mt5WantedTfs.htf]) {
+    if (!tf) continue;
+    const entry = mt5CandleStore[`${appSym}|${tf}`];
+    if (!entry || !Array.isArray(entry.candles) || !entry.candles.length) continue;
+    const last = entry.candles[entry.candles.length - 1];
+    if (!last || last.isClosed) continue;
+    last.close = bid;
+    if (bid > last.high) last.high = bid;
+    if (bid < last.low) last.low = bid;
+  }
+}
+
+function parseMt5Telemetry(rawText) {
+  if (!rawText) return;
+  const now = Date.now();
+  const nextPositions = {};
+  const lines = String(rawText).split(/\r?\n/);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    const p = line.split("|");
+    if (p[0] === "QUOTE" && p.length >= 5) {
+      const appSym = String(p[1] || "").toUpperCase();
+      const xmSymbol = String(p[2] || appSym);
+      const bid = parseFloat(p[3]);
+      const ask = parseFloat(p[4]);
+      const contractSize = p.length >= 6 ? parseFloat(p[5]) || 0 : 0;
+      const tickSize = p.length >= 7 ? parseFloat(p[6]) || 0 : 0;
+      const tickValue = p.length >= 8 ? parseFloat(p[7]) || 0 : 0;
+      if (!appSym || !(bid > 0) || !(ask > 0)) continue;
+      const spread = Math.max(0, ask - bid);
+      const spreadPct = (spread / bid) * 100;
+      mt5Quotes[appSym] = {
+        symbol: appSym,
+        xmSymbol,
+        bid,
+        ask,
+        spread,
+        spreadPct,
+        contractSize: contractSize > 0 ? contractSize : (mt5Quotes[appSym]?.contractSize || 0),
+        tickSize: tickSize > 0 ? tickSize : (mt5Quotes[appSym]?.tickSize || 0),
+        tickValue: tickValue > 0 ? tickValue : (mt5Quotes[appSym]?.tickValue || 0),
+        updatedAt: now,
+      };
+      updateFormingCandleWithLiveBid(appSym, bid);
+    } else if (p[0] === "POS" && p.length >= 13) {
+      const appSym = String(p[1] || "").toUpperCase();
+      const xmSymbol = String(p[2] || appSym);
+      const ticket = String(p[3] || "");
+      const dir = String(p[4] || "").toUpperCase() === "SELL" ? "SELL" : "BUY";
+      const lots = parseFloat(p[5]) || 0;
+      const openPrice = parseFloat(p[6]) || 0;
+      const curPrice = parseFloat(p[7]) || 0;
+      const sl = parseFloat(p[8]) || 0;
+      const tp = parseFloat(p[9]) || 0;
+      const profit = parseFloat(p[10]) || 0;
+      const swap = parseFloat(p[11]) || 0;
+      let commission = 0;
+      let openTime = 0;
+      let magic = 0;
+      if (p.length >= 15) {
+        commission = parseFloat(p[12]) || 0;
+        openTime = parseInt(p[13], 10) || 0;
+        magic = parseInt(p[14], 10) || 0;
+      } else {
+        openTime = parseInt(p[12], 10) || 0;
+        magic = p.length >= 14 ? parseInt(p[13], 10) || 0 : 0;
+      }
+      if (!appSym || !(lots > 0) || !(openPrice > 0)) continue;
+      const netProfit = Number((profit + swap + commission).toFixed(2));
+      const existing = nextPositions[appSym];
+      if (!existing) {
+        nextPositions[appSym] = {
+          symbol: appSym,
+          xmSymbol,
+          ticket,
+          dir,
+          lots,
+          openPrice,
+          curPrice,
+          sl,
+          tp,
+          profit,
+          swap,
+          commission,
+          netProfit,
+          openTime,
+          magic,
+          updatedAt: now,
+        };
+      } else if (existing.dir === dir) {
+        // Aggregate multiple same-direction positions on the same XM symbol
+        const totLots = Number((existing.lots + lots).toFixed(4));
+        const avgEntry = (existing.openPrice * existing.lots + openPrice * lots) / totLots;
+        existing.lots = totLots;
+        existing.openPrice = avgEntry;
+        existing.curPrice = curPrice || existing.curPrice;
+        existing.sl = sl > 0 ? sl : existing.sl;
+        existing.tp = tp > 0 ? tp : existing.tp;
+        existing.profit = Number((existing.profit + profit).toFixed(2));
+        existing.swap = Number((existing.swap + swap).toFixed(2));
+        existing.commission = Number((existing.commission + commission).toFixed(2));
+        existing.netProfit = Number((existing.netProfit + netProfit).toFixed(2));
+        if (openTime > 0 && (!existing.openTime || openTime < existing.openTime)) existing.openTime = openTime;
+      } else if (magic === 202602 && existing.magic !== 202602) {
+        nextPositions[appSym] = {
+          symbol: appSym, xmSymbol, ticket, dir, lots, openPrice, curPrice,
+          sl, tp, profit, swap, commission, netProfit, openTime, magic, updatedAt: now,
+        };
+      }
+    }
+  }
+  mt5Positions = nextPositions;
+}
 let mt5ExecLogs = (() => {
   try {
     if (fs.existsSync(MT5_LOG_FILE)) return JSON.parse(fs.readFileSync(MT5_LOG_FILE, "utf8")) || [];
@@ -219,6 +341,8 @@ function loadMt5Config() {
 }
 
 function saveMt5Config(cfg) {
+  const rawAuto = String(cfg.manualAutoSl || "off").toLowerCase();
+  const manualAutoSl = rawAuto === "5m" || rawAuto === "15m" ? rawAuto : "off";
   const merged = {
     ...DEFAULT_MT5_CONFIG,
     ...cfg,
@@ -230,11 +354,18 @@ function saveMt5Config(cfg) {
     tradeTrail: cfg.tradeTrail !== false,
     tradeClose: cfg.tradeClose !== false,
     perCoinPresets: cfg.perCoinPresets !== false,
+    manualAutoSl,
+    manualStPeriod: Math.max(2, parseInt(cfg.manualStPeriod, 10) || 10),
+    manualStMult: Math.max(0.5, parseFloat(cfg.manualStMult) || 3.0),
     allowedSymbols: Array.isArray(cfg.allowedSymbols) && cfg.allowedSymbols.length ? cfg.allowedSymbols : DEFAULT_MT5_CONFIG.allowedSymbols,
   };
   fs.writeFileSync(MT5_CONFIG_FILE, JSON.stringify(merged, null, 2), "utf8");
+  mt5ManualCfgSyncCounter = 0; // Push updated manualAutoSl immediately on next MT5 poll
   return merged;
 }
+
+let mt5LastSentManualCfg = "";
+let mt5ManualCfgSyncCounter = 0;
 
 function addMt5Log(entry) {
   mt5ExecLogs.unshift({ time: new Date().toISOString(), ...entry });
@@ -684,11 +815,14 @@ http.createServer(async (req, res) => {
   }
   if (urlPath === "/api/mt5/status" && req.method === "GET") {
     const ageSec = mt5LastHeartbeat ? Math.round((Date.now() - mt5LastHeartbeat) / 1000) : null;
+    const connected = ageSec !== null && ageSec <= 15;
     return sendJson(res, 200, {
       ok: true,
-      connected: ageSec !== null && ageSec <= 15,
+      connected,
       lastHeartbeatSecAgo: ageSec,
       account: mt5AccountInfo,
+      quotes: mt5Quotes,
+      positions: connected ? mt5Positions : {},
       pendingCount: mt5Queue.length,
       logs: mt5ExecLogs.slice(0, 30),
       config: loadMt5Config(),
@@ -740,9 +874,85 @@ http.createServer(async (req, res) => {
       return sendJson(res, 400, { ok: false, error: err.message });
     }
   }
-  // Plain-text poll endpoint for MQL5 EA (easy to parse in MQL5 without JSON library)
-  if (urlPath === "/api/mt5/poll" && req.method === "GET") {
+  // User-triggered button: Set/tighten SL of open manual XM trades to 5m or 15m SuperTrend line
+  if (urlPath === "/api/mt5/manual-st-sl" && req.method === "POST") {
+    try {
+      const mt5Online = mt5LastHeartbeat > 0 && Date.now() - mt5LastHeartbeat <= 15000;
+      if (!mt5Online) {
+        return sendJson(res, 200, { ok: false, error: "MT5 EA is offline. Attach SuperTrendV2_XM_Bridge on MT5." });
+      }
+      const body = await readJsonBody(req);
+      const tf = String(body.tf || "15m").toLowerCase() === "5m" ? "5m" : "15m";
+      const action = tf === "5m" ? "MANUAL_ST5_SL" : "MANUAL_ST15_SL";
+      const symbol = String(body.symbol || "ALL").toUpperCase().replace(/[|\r\n]/g, "");
+      const stPeriod = Math.max(2, parseInt(body.stPeriod, 10) || 10);
+      const stMult = Math.max(0.5, parseFloat(body.stMult) || 3.0);
+      const id = `manst-${tf}-${Date.now()}`;
+      const cmd = {
+        id,
+        action,
+        symbol: symbol || "ALL",
+        sl: stPeriod,
+        tp: stMult,
+        riskUsd: 0,
+        maxSpreadPct: 0,
+        createdAt: Date.now(),
+      };
+      mt5Queue.push(cmd);
+      if (mt5Queue.length > 30) mt5Queue.shift();
+      console.log(`[MT5 QUEUE] ${action} (${cmd.symbol}) | ${tf} ST(${stPeriod}, ${stMult})`);
+      return sendJson(res, 200, { ok: true, id, tf, queued: cmd });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+  // Toggle continuous Auto-Trailing SL for manual XM trades ("off" | "5m" | "15m")
+  if (urlPath === "/api/mt5/manual-auto-sl" && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      const curCfg = loadMt5Config();
+      const rawMode = String(body.mode || "off").toLowerCase();
+      const mode = rawMode === "5m" || rawMode === "15m" ? rawMode : "off";
+      const stPeriod = Math.max(2, parseInt(body.stPeriod, 10) || curCfg.manualStPeriod || 10);
+      const stMult = Math.max(0.5, parseFloat(body.stMult) || curCfg.manualStMult || 3.0);
+      const saved = saveMt5Config({
+        ...curCfg,
+        manualAutoSl: mode,
+        manualStPeriod: stPeriod,
+        manualStMult: stMult,
+      });
+      console.log(`[MT5 MANUAL AUTO-SL] Mode=${mode.toUpperCase()} | ST(${stPeriod}, ${stMult})`);
+
+      // Also fire an immediate 1-shot SL snap when turned ON while MT5 is online
+      let immediateId = null;
+      const mt5Online = mt5LastHeartbeat > 0 && Date.now() - mt5LastHeartbeat <= 15000;
+      if ((mode === "5m" || mode === "15m") && mt5Online) {
+        immediateId = `manst-${mode}-${Date.now()}`;
+        mt5Queue.push({
+          id: immediateId,
+          action: mode === "5m" ? "MANUAL_ST5_SL" : "MANUAL_ST15_SL",
+          symbol: "ALL",
+          sl: stPeriod,
+          tp: stMult,
+          riskUsd: 0,
+          maxSpreadPct: 0,
+          createdAt: Date.now(),
+        });
+      }
+      return sendJson(res, 200, { ok: true, mode, id: immediateId, config: saved });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+  // Plain-text poll endpoint for MQL5 EA (GET or POST with live Bid/Ask quotes & open XM positions)
+  if (urlPath === "/api/mt5/poll" && (req.method === "GET" || req.method === "POST")) {
     mt5LastHeartbeat = Date.now();
+    if (req.method === "POST") {
+      try {
+        const rawBody = await readTextBody(req);
+        parseMt5Telemetry(rawBody);
+      } catch (_) {}
+    }
     const q = parsedUrl.searchParams;
     if (q.get("login")) {
       mt5AccountInfo = {
@@ -771,6 +981,15 @@ http.createServer(async (req, res) => {
     }
     // Clear queue once delivered (EA will ack result)
     mt5Queue = [];
+
+    // Keep EA's Manual Auto-SL setting synced on config change & periodic heartbeat (survives EA re-attach)
+    const activeMt5Cfg = loadMt5Config();
+    const manualCfgLine = `MANUAL_CFG|${activeMt5Cfg.manualAutoSl || "off"}|${activeMt5Cfg.manualStPeriod || 10}|${activeMt5Cfg.manualStMult || 3.0}`;
+    if (manualCfgLine !== mt5LastSentManualCfg || mt5ManualCfgSyncCounter % 15 === 0) {
+      lines.unshift(manualCfgLine);
+      mt5LastSentManualCfg = manualCfgLine;
+    }
+    mt5ManualCfgSyncCounter++;
 
     // Request live XM MT5 candles (GOLD & US500 prioritized + round-robin so no symbol starves)
     const wantedList = [mt5WantedTfs.tf];
@@ -820,7 +1039,22 @@ http.createServer(async (req, res) => {
       const tf = String(q.get("tf") || "1h");
       const xmSym = String(q.get("xmSym") || sym);
       const mode = String(q.get("mode") || "full").toLowerCase();
+      const qBid = parseFloat(q.get("bid") || "0");
+      const qAsk = parseFloat(q.get("ask") || "0");
       if (!sym) return sendJson(res, 400, { ok: false, error: "Missing symbol" });
+      if (qBid > 0 && qAsk > 0) {
+        const spread = Math.max(0, qAsk - qBid);
+        mt5Quotes[sym] = {
+          ...(mt5Quotes[sym] || {}),
+          symbol: sym,
+          xmSymbol: xmSym,
+          bid: qBid,
+          ask: qAsk,
+          spread,
+          spreadPct: (spread / qBid) * 100,
+          updatedAt: Date.now(),
+        };
+      }
       const rawText = await readTextBody(req);
       const incoming = parseCsvCandles(rawText);
       if (!incoming.length) return sendJson(res, 200, { ok: true, count: 0 });
@@ -857,6 +1091,8 @@ http.createServer(async (req, res) => {
         xmSymbol: mainEntry.xmSymbol || sym,
         source: "XM_MT5",
         updatedAt: mainEntry.updatedAt,
+        quote: mt5Quotes[sym] || null,
+        position: mt5Positions[sym] || null,
         candles: mainEntry.candles,
         htfCandles: htfEntry?.candles?.length ? htfEntry.candles : [],
       });
