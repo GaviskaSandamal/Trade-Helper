@@ -7,6 +7,7 @@ const os = require("os");
 const PORT = process.env.PORT || 3051;
 const ROOT = __dirname;
 const LOGS_DIR = path.join(ROOT, "logs");
+const HISTORY_CACHE_DIR = path.join(LOGS_DIR, "history_cache");
 const TRADES_JSON = path.join(LOGS_DIR, "trades_history.json");
 const TRADES_CSV = path.join(LOGS_DIR, "trades_history.csv");
 const TG_CONFIG_FILE = path.join(LOGS_DIR, "telegram_config.json");
@@ -403,6 +404,7 @@ const MIME = {
 };
 
 fs.mkdirSync(LOGS_DIR, { recursive: true });
+fs.mkdirSync(HISTORY_CACHE_DIR, { recursive: true });
 
 function loadSavedTrades() {
   try {
@@ -1158,6 +1160,51 @@ http.createServer(async (req, res) => {
 
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
     return res.end("OK");
+  }
+
+  // API: Local Disk Historical Candle Cache (Oct 1+ Backtest fast loader)
+  if (urlPath === "/api/history/cache" && req.method === "GET") {
+    const q = parsedUrl.searchParams;
+    const sym = String(q.get("symbol") || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+    const tf = String(q.get("tf") || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (!sym || !tf) return sendJson(res, 400, { ok: false, error: "Missing symbol or tf" });
+    const fp = path.join(HISTORY_CACHE_DIR, `${sym}_${tf}.json`);
+    if (!fs.existsSync(fp)) return sendJson(res, 200, { ok: true, rows: [] });
+    try {
+      const rows = JSON.parse(fs.readFileSync(fp, "utf8"));
+      return sendJson(res, 200, { ok: true, rows: Array.isArray(rows) ? rows : [] });
+    } catch (_) {
+      return sendJson(res, 200, { ok: true, rows: [] });
+    }
+  }
+  if (urlPath === "/api/history/cache" && req.method === "POST") {
+    try {
+      const q = parsedUrl.searchParams;
+      const sym = String(q.get("symbol") || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+      const tf = String(q.get("tf") || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+      if (!sym || !tf) return sendJson(res, 400, { ok: false, error: "Missing symbol or tf" });
+      const body = await readJsonBody(req);
+      const incoming = Array.isArray(body.rows) ? body.rows : [];
+      const fp = path.join(HISTORY_CACHE_DIR, `${sym}_${tf}.json`);
+      const map = new Map();
+      if (fs.existsSync(fp)) {
+        try {
+          const prev = JSON.parse(fs.readFileSync(fp, "utf8"));
+          if (Array.isArray(prev)) {
+            for (const r of prev) if (Array.isArray(r) && r[0] > 0) map.set(r[0], r);
+          }
+        } catch (_) {}
+      }
+      for (const r of incoming) {
+        if (Array.isArray(r) && Number(r[0]) > 0) map.set(Number(r[0]), r);
+      }
+      const merged = Array.from(map.values()).sort((a, b) => a[0] - b[0]);
+      const capped = merged.length > 40000 ? merged.slice(-40000) : merged;
+      fs.writeFileSync(fp, JSON.stringify(capped), "utf8");
+      return sendJson(res, 200, { ok: true, total: capped.length });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
   }
 
   // API: Download full persistent CSV log

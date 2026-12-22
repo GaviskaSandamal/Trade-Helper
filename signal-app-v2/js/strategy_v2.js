@@ -61,13 +61,19 @@ export const DEFAULT_CONFIG_V2 = {
   sessionEndUtc: 24,
   useAdxFilter: false, // Optional ADX >= adxMin & +DI/-DI alignment chop filter
   adxMin: 20,
+  useStreakGuard: true, // Pause coin for streakCooldownBars after maxLossStreak consecutive losses
+  maxLossStreak: 2,
+  streakCooldownBars: 24,
   useBe: true,
   beTriggerR: 1.0,
   beLockR: 0.2,
+  stTpMode: "liq", // "trail" | "fixed_r" | "liq" | "climax"
+  stTpR: 0, // 0 = Trail SL Only; >0 = Fixed Target TP (R) + ST Trail SL + Auto BE+
+  liqTpMinR: 1.25, // Minimum R distance when picking Next BSL/SSL Liquidity Pool TP
   liqPivotLen: 5,
   liqMinWickRatio: 0.35,
   liqSlBufferPct: 0.1,
-  liqTpR: 2.0,
+  liqTpR: 2.5,
   liqMaxLevels: 4,
   sizingMode: "risk", // "risk" (auto XM lots for target $ risk) | "lots" (per-coin XM lots) | "usd" (fixed USD notional)
   sizingVersion: 6,
@@ -305,6 +311,7 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
   const ema200 = calcEMA(closes, cfg.emaLen);
   const ema50 = calcEMA(closes, 50);
   const ema21 = calcEMA(closes, 21);
+  const ema9 = calcEMA(closes, 9);
   const rsi = calcRSI(closes, cfg.rsiLen || 14);
   const volSma = calcSMA(candles.map((c) => c.volume || 0), 20);
   const adxData = calcADX(candles, 14);
@@ -314,19 +321,36 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
   const dp = candles[n - 1].close < 1 ? 5 : candles[n - 1].close < 20 ? 4 : 2;
   const fPx = (v) => Number(v).toFixed(dp);
 
+  const htfClosedMaxIdx = (() => {
+    if (!htfCandles || !htfSt || !htfCandles.length) return -1;
+    let idx = htfCandles.length - 1;
+    while (idx >= 0 && htfCandles[idx].isClosed === false) idx--;
+    return idx;
+  })();
   const getHtfTrendAt = (t) => {
-    if (!htfCandles || !htfSt) return 0;
-    for (let j = htfCandles.length - 1; j >= 0; j--) {
-      if (htfCandles[j].isClosed !== false && htfCandles[j].time < t) return htfSt.trend[j];
+    if (htfClosedMaxIdx < 0) return 0;
+    let lo = 0, hi = htfClosedMaxIdx, ans = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (htfCandles[mid].time < t) {
+        ans = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
     }
-    return 0;
+    return ans >= 0 ? htfSt.trend[ans] : 0;
   };
+  const tradeFromTime = Number(cfg.tradeFromTime) > 0 ? Number(cfg.tradeFromTime) : 0;
 
   let posDir = 0; // 1 BUY, -1 SELL, 0 FLAT
   let activeSource = null; // "ST" | "LIQ"
   let activeEntry = null;
   let activeSL = null;
   let activeTP = null;
+  let activeTpR = 0;
+  let activeTpLabel = "";
+  let activePeakR = 0;
   let activeSlDist = null;
   let activeQty = 0;
   let activeLots = 0;
@@ -335,6 +359,9 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
   let beHit = false;
   let slTrailed = false;
   let skippedSignals = 0;
+  let consecLosses = 0;
+  let streakCooldownUntil = 0;
+  const barSecEst = n >= 3 ? Math.max(60, candles[n - 2].time - candles[n - 3].time) : 300;
 
   // Liquidity pools (non-repainting confirmed swing highs = BSL, swing lows = SSL)
   const pivLen = Math.max(2, parseInt(cfg.liqPivotLen, 10) || 5);
@@ -342,12 +369,57 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
   const minWickRatio = Math.max(0.05, Math.min(0.9, Number(cfg.liqMinWickRatio) || 0.35));
   const slBufFrac = Math.max(0, Number(cfg.liqSlBufferPct) || 0.1) / 100;
   const liqTpR = Math.max(0, Number(cfg.liqTpR) || 0);
+  const stTpR = Math.max(0, Number(cfg.stTpR) || 0);
+  const liqTpMinR = Math.max(0.8, Number(cfg.liqTpMinR) || 1.25);
+  const effStTpMode = (() => {
+    const m = String(cfgInput.stTpMode || cfg.stTpMode || "").toLowerCase();
+    if (m === "liq" || m === "climax" || m === "fixed_r" || m === "trail") {
+      if (m === "fixed_r" && !(stTpR > 0)) return "trail";
+      if (!cfgInput.stTpMode && m === "trail" && stTpR > 0) return "fixed_r";
+      return m;
+    }
+    return stTpR > 0 ? "fixed_r" : "trail";
+  })();
   const mode = cfg.strategyMode || "supertrend";
   const allowST = mode === "supertrend" || mode === "both";
   const allowLiq = mode === "liquidity" || mode === "both";
 
   const bslLevels = []; // { price, time }
   const sslLevels = []; // { price, time }
+  // Deep non-repainting structural liquidity pools (multi-session untouched BSL/SSL + HTF swings)
+  const structBsl = []; // { price, time }
+  const structSsl = []; // { price, time }
+  const htfPivots = []; // { type: "BSL"|"SSL", price, confirmTime, pivotTime }
+  if (Array.isArray(htfCandles) && htfCandles.length > 8) {
+    const hp = 3;
+    const hEnd = htfCandles[htfCandles.length - 1].isClosed === false ? htfCandles.length - 2 : htfCandles.length - 1;
+    for (let j = hp; j <= hEnd - hp; j++) {
+      const hc = htfCandles[j];
+      let isH = true, isL = true, sH = false, sL = false;
+      for (let k = j - hp; k <= j + hp; k++) {
+        if (k === j) continue;
+        if (htfCandles[k].high > hc.high) isH = false;
+        else if (htfCandles[k].high < hc.high) sH = true;
+        if (htfCandles[k].low < hc.low) isL = false;
+        else if (htfCandles[k].low > hc.low) sL = true;
+      }
+      const confirmTime = htfCandles[j + hp].time;
+      if (isH && sH) {
+        let brokenTime = 0;
+        for (let m = j + hp + 1; m <= hEnd; m++) {
+          if (htfCandles[m].high > hc.high) { brokenTime = htfCandles[m].time; break; }
+        }
+        htfPivots.push({ type: "BSL", price: hc.high, pivotTime: hc.time, confirmTime, brokenTime });
+      }
+      if (isL && sL) {
+        let brokenTime = 0;
+        for (let m = j + hp + 1; m <= hEnd; m++) {
+          if (htfCandles[m].low < hc.low) { brokenTime = htfCandles[m].time; break; }
+        }
+        htfPivots.push({ type: "SSL", price: hc.low, pivotTime: hc.time, confirmTime, brokenTime });
+      }
+    }
+  }
   let lastSweepInfo = null; // { type: "SSL_SWEEP"|"BSL_SWEEP", level, time }
 
   const events = [];
@@ -389,6 +461,15 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
       pnl: netPnl,
       win: netPnl > 0,
     });
+    if (netPnl > 0) {
+      consecLosses = 0;
+    } else if (netPnl < 0) {
+      consecLosses += 1;
+      if (cfg.useStreakGuard && consecLosses >= (Number(cfg.maxLossStreak) || 2)) {
+        streakCooldownUntil = exitTime + (Number(cfg.streakCooldownBars) || 24) * barSecEst;
+        consecLosses = 0;
+      }
+    }
     events.push({
       id: `exit-${cfg.symbol}-${exitTime}-${posDir}-${reason.replace(/\s+/g, "")}`,
       symbol: cfg.symbol,
@@ -401,12 +482,13 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
     });
 
     posDir = 0; activeSource = null; activeEntry = null; activeSL = null; activeTP = null;
+    activeTpR = 0; activeTpLabel = ""; activePeakR = 0;
     activeSlDist = null; activeQty = 0; activeLots = 0; activeRiskUsd = 0; activeEntryTime = null; beHit = false; slTrailed = false;
   };
 
   // Seed initial swing liquidity pools prior to trading start index
   const startIdx = cfg.emaLen + 1;
-  const checkPivotAt = (pIdx) => {
+  const checkPivotAt = (pIdx, seedOnlyStruct = false) => {
     if (pIdx < pivLen || pIdx + pivLen >= n) return;
     const pC = candles[pIdx];
     let isHigh = true;
@@ -422,21 +504,79 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
       if (!isHigh && !isLow) break;
     }
     if (isHigh && strictHigh) {
-      bslLevels.push({ price: pC.high, time: pC.time });
-      if (bslLevels.length > maxLvls * 2) bslLevels.shift();
+      structBsl.push({ price: pC.high, time: pC.time });
+      if (structBsl.length > 40) structBsl.shift();
+      if (!seedOnlyStruct) {
+        bslLevels.push({ price: pC.high, time: pC.time });
+        if (bslLevels.length > maxLvls * 2) bslLevels.shift();
+      }
     }
     if (isLow && strictLow) {
-      sslLevels.push({ price: pC.low, time: pC.time });
-      if (sslLevels.length > maxLvls * 2) sslLevels.shift();
+      structSsl.push({ price: pC.low, time: pC.time });
+      if (structSsl.length > 40) structSsl.shift();
+      if (!seedOnlyStruct) {
+        sslLevels.push({ price: pC.low, time: pC.time });
+        if (sslLevels.length > maxLvls * 2) sslLevels.shift();
+      }
     }
   };
-  for (let pre = Math.max(pivLen, startIdx - 60); pre < startIdx; pre++) {
-    checkPivotAt(pre - pivLen);
+  for (let pre = pivLen; pre < startIdx; pre++) {
+    const recentWindow = pre >= Math.max(pivLen, startIdx - 60);
+    checkPivotAt(pre - pivLen, !recentWindow);
     // Clear levels already broken before startIdx
     const pc = candles[pre];
-    for (let b = bslLevels.length - 1; b >= 0; b--) { if (pc.high > bslLevels[b].price) bslLevels.splice(b, 1); }
-    for (let s = sslLevels.length - 1; s >= 0; s--) { if (pc.low < sslLevels[s].price) sslLevels.splice(s, 1); }
+    for (let b = structBsl.length - 1; b >= 0; b--) { if (pc.high > structBsl[b].price) structBsl.splice(b, 1); }
+    for (let s = structSsl.length - 1; s >= 0; s--) { if (pc.low < structSsl[s].price) structSsl.splice(s, 1); }
+    if (recentWindow) {
+      for (let b = bslLevels.length - 1; b >= 0; b--) { if (pc.high > bslLevels[b].price) bslLevels.splice(b, 1); }
+      for (let s = sslLevels.length - 1; s >= 0; s--) { if (pc.low < sslLevels[s].price) sslLevels.splice(s, 1); }
+    }
   }
+
+  const pickNextLiquidityTp = (dir, fillEntry, barSpread, candSlDist, barIdx) => {
+    if (!(candSlDist > 0)) return null;
+    const curTime = candles[barIdx].time;
+    const cands = [];
+    if (dir === 1) {
+      for (const l of structBsl) if (l.price > fillEntry) cands.push(l.price);
+      for (const hp of htfPivots) {
+        if (hp.type !== "BSL" || hp.confirmTime >= curTime || hp.price <= fillEntry) continue;
+        if (hp.brokenTime > 0 && hp.brokenTime < curTime) continue;
+        let broken = false;
+        for (let k = barIdx; k >= Math.max(0, barIdx - 16) && candles[k].time >= (hp.brokenTime || hp.confirmTime); k--) {
+          if (candles[k].high >= hp.price) { broken = true; break; }
+        }
+        if (!broken) cands.push(hp.price);
+      }
+      cands.sort((a, b) => a - b);
+      for (const px of cands) {
+        const r = (px - fillEntry) / candSlDist;
+        if (r >= liqTpMinR && r <= 10) {
+          return { bidTp: px, mt5Tp: px, tpR: Number(r.toFixed(2)), label: "BSL LIQ TP" };
+        }
+      }
+    } else {
+      for (const l of structSsl) if (l.price < fillEntry) cands.push(l.price);
+      for (const hp of htfPivots) {
+        if (hp.type !== "SSL" || hp.confirmTime >= curTime || hp.price >= fillEntry) continue;
+        if (hp.brokenTime > 0 && hp.brokenTime < curTime) continue;
+        let broken = false;
+        for (let k = barIdx; k >= Math.max(0, barIdx - 16) && candles[k].time >= (hp.brokenTime || hp.confirmTime); k--) {
+          if (candles[k].low <= hp.price) { broken = true; break; }
+        }
+        if (!broken) cands.push(hp.price);
+      }
+      cands.sort((a, b) => b - a);
+      for (const px of cands) {
+        const exitFill = isMt5Feed ? px + barSpread : px;
+        const r = (fillEntry - exitFill) / candSlDist;
+        if (r >= liqTpMinR && r <= 10) {
+          return { bidTp: px, mt5Tp: exitFill, tpR: Number(r.toFixed(2)), label: "SSL LIQ TP" };
+        }
+      }
+    }
+    return null;
+  };
 
   for (let i = startIdx; i < n; i++) {
     const c = candles[i];
@@ -487,10 +627,44 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
         const reason = beHit ? "BE+ / TRAIL SL" : slTrailed ? "ST TRAIL SL" : "SL HIT";
         closePosition(activeSL, c.time, reason);
       } else if (tpHit) {
-        closePosition(activeTP, c.time, `LIQ TP (${liqTpR}R)`);
+        const hitR = activeTpR > 0 ? activeTpR : (activeSource === "LIQ" ? liqTpR : stTpR);
+        const lbl = activeTpLabel || (activeSource === "LIQ" ? "LIQ TP" : "TARGET TP");
+        closePosition(activeTP, c.time, `${lbl} (${hitR}R)`);
       } else {
+        // Dynamic Momentum Climax Exit (RSI Exhaustion / Opposite Liq Sweep / Extended EMA9 Breakdown)
+        let climaxClosed = false;
+        if (activeSource === "ST" && effStTpMode === "climax" && activeSlDist > 0) {
+          const barSprd = isMt5Feed ? getSpreadAt(c.close) : 0;
+          const curProfitDist = posDir === 1 ? (c.close - activeEntry) : (activeEntry - (c.close + barSprd));
+          const highProfitDist = posDir === 1 ? (c.high - activeEntry) : (activeEntry - (c.low + barSprd));
+          const curR = curProfitDist / activeSlDist;
+          const barHighR = highProfitDist / activeSlDist;
+          if (barHighR > activePeakR) activePeakR = barHighR;
+
+          let climaxReason = "";
+          if (curR >= 1.0 && ((posDir === 1 && liqSellSweep) || (posDir === -1 && liqBuySweep))) {
+            climaxReason = "CLIMAX LIQ SWEEP";
+          } else if (curR >= 1.2 && rsi[i] !== null && rsi[i - 1] !== null) {
+            if (posDir === 1 && ((rsi[i - 1] >= 74 && rsi[i] < rsi[i - 1] && c.close < c.open) || (rsi[i] >= 78 && barRange > 0 && upperWick / barRange >= 0.40))) {
+              climaxReason = "CLIMAX RSI";
+            } else if (posDir === -1 && ((rsi[i - 1] <= 26 && rsi[i] > rsi[i - 1] && c.close > c.open) || (rsi[i] <= 22 && barRange > 0 && lowerWick / barRange >= 0.40))) {
+              climaxReason = "CLIMAX RSI";
+            }
+          }
+          if (!climaxReason && activePeakR >= 2.0 && curR >= 1.1 && ema9[i] !== null) {
+            if ((posDir === 1 && c.close < ema9[i] && c.close < c.open) || (posDir === -1 && c.close > ema9[i] && c.close > c.open)) {
+              climaxReason = "CLIMAX EMA9";
+            }
+          }
+          if (climaxReason) {
+            markers.push({ time: c.time, position: posDir === 1 ? "aboveBar" : "belowBar", color: "#facc15", shape: "circle", text: "⚡CLIMAX" });
+            closePosition(c.close, c.time, climaxReason);
+            climaxClosed = true;
+          }
+        }
+
         // Auto BE+ at 1.0R (accounting for XM Bid/Ask spread so BE+ locks real profit on XM)
-        if (cfg.useBe && !beHit && activeSlDist > 0) {
+        if (!climaxClosed && cfg.useBe && !beHit && activeSlDist > 0) {
           const barSprd = isMt5Feed ? getSpreadAt(c.close) : 0;
           const trig = posDir === 1
             ? activeEntry + activeSlDist * cfg.beTriggerR
@@ -520,7 +694,7 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
         }
 
         // Trail SL along SuperTrend line (for ST trades, or LIQ trades when liqTpR === 0)
-        if (activeSource === "ST" || liqTpR === 0) {
+        if (posDir !== 0 && (activeSource === "ST" || liqTpR === 0)) {
           if (posDir === 1 && st.up[i] !== null && st.up[i] > activeSL && st.up[i] < c.close) {
             const prevSl = activeSL;
             activeSL = st.up[i];
@@ -556,6 +730,10 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
       }
     }
 
+      // Clear structural liquidity levels broken on bar i (after TP / sweep checks)
+      for (let b = structBsl.length - 1; b >= 0; b--) { if (c.high > structBsl[b].price) structBsl.splice(b, 1); }
+      for (let s = structSsl.length - 1; s >= 0; s--) { if (c.low < structSsl[s].price) structSsl.splice(s, 1); }
+
     const buyFlip = st.trend[i] === 1 && st.trend[i - 1] === -1;
     const sellFlip = st.trend[i] === -1 && st.trend[i - 1] === 1;
 
@@ -572,6 +750,13 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
     const htfT = cfg.useHtfSt ? getHtfTrendAt(c.time) : 0;
 
     const tryEnter = (dir, source, candEntry, candSL, extraTag) => {
+      if (tradeFromTime > 0 && c.time < tradeFromTime) {
+        return false;
+      }
+      if (cfg.useStreakGuard && streakCooldownUntil > 0 && c.time < streakCooldownUntil) {
+        skippedSignals++;
+        return false;
+      }
       if (cfg.useSessionFilter) {
         const hr = new Date(c.time * 1000).getUTCHours();
         const sHr = Number(cfg.sessionStartUtc ?? 12);
@@ -620,12 +805,39 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
         skippedSignals++;
         return false;
       }
+      let nextBidTp = null;
+      let mt5Tp = 0;
+      let effTpR = 0;
+      let tpLabel = "";
+      if (source === "LIQ") {
+        if (liqTpR > 0) {
+          effTpR = liqTpR;
+          nextBidTp = dir === 1 ? fillEntry + candSlDist * effTpR : (candEntry - barSpread) - candSlDist * effTpR;
+          mt5Tp = isMt5Feed && dir === -1 ? nextBidTp + barSpread : nextBidTp;
+          tpLabel = "LIQ TP";
+        }
+      } else if (effStTpMode === "liq") {
+        const dyn = pickNextLiquidityTp(dir, fillEntry, barSpread, candSlDist, i);
+        if (dyn) {
+          nextBidTp = dyn.bidTp;
+          mt5Tp = dyn.mt5Tp;
+          effTpR = dyn.tpR;
+          tpLabel = dyn.label;
+        }
+      } else if (effStTpMode === "fixed_r" && stTpR > 0) {
+        effTpR = stTpR;
+        nextBidTp = dir === 1 ? fillEntry + candSlDist * effTpR : (candEntry - barSpread) - candSlDist * effTpR;
+        mt5Tp = isMt5Feed && dir === -1 ? nextBidTp + barSpread : nextBidTp;
+        tpLabel = "TARGET TP";
+      }
+
       activeSource = source;
       activeEntry = fillEntry;
       activeSL = candSL;
-      activeTP = source === "LIQ" && liqTpR > 0
-        ? (dir === 1 ? fillEntry + candSlDist * liqTpR : (candEntry - barSpread) - candSlDist * liqTpR)
-        : null;
+      activeTP = nextBidTp;
+      activeTpR = effTpR;
+      activeTpLabel = tpLabel;
+      activePeakR = 0;
       activeSlDist = candSlDist;
       activeQty = candQty;
       activeLots = candLots;
@@ -644,7 +856,10 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
         shape: dir === 1 ? "arrowUp" : "arrowDown",
         text: isLiq ? `LIQ ${dirName}` : dirName,
       });
-      const tpPart = activeTP !== null ? ` | TP: ${fPx(activeTP)} (${liqTpR}R)` : "";
+      const shownEvTp = mt5Tp > 0 ? mt5Tp : activeTP;
+      const tpPart = shownEvTp !== null && effTpR > 0
+        ? ` | ${tpLabel || "TP"}: ${fPx(shownEvTp)} (${effTpR}R)`
+        : (effStTpMode === "climax" ? " | Exit: Climax + Trail" : (effStTpMode === "liq" ? " | Exit: Open-Sky Trail" : ""));
       events.push({
         id: `${source.toLowerCase()}-${dirName.toLowerCase()}-${cfg.symbol}-${c.time}`,
         symbol: cfg.symbol,
@@ -653,6 +868,9 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
         time: c.time,
         price: activeEntry,
         sl: activeSL,
+        tp: activeTP,
+        mt5Tp,
+        tpR: effTpR,
         lots: activeLots,
         qty: activeQty,
         msg: `[${cfg.symbol}] ${extraTag} @ ${fPx(activeEntry)} | SL: ${fPx(activeSL)}${tpPart} | XM Lot: ${lotStr} (${activeQty} ${baseCoin}, $${(activeEntry * activeQty).toFixed(0)}) | Risk: $${activeRiskUsd.toFixed(2)}`,
@@ -706,6 +924,12 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
   const netPnl = trades.reduce((a, b) => a + b.pnl, 0);
   const winRate = totalTrades > 0 ? (wins / totalTrades) * 100 : 0;
   const profitFactor = gl > 0 ? gp / gl : gp > 0 ? 99.9 : 0;
+  let eqCurve = 0, eqPeak = 0, maxDrawdown = 0;
+  for (const t of trades) {
+    eqCurve += t.pnl;
+    if (eqCurve > eqPeak) eqPeak = eqCurve;
+    if (eqPeak - eqCurve > maxDrawdown) maxDrawdown = eqPeak - eqCurve;
+  }
 
   // Build chart series (SuperTrend Up green, SuperTrend Down red, EMA 200 white)
   const stUpSeries = [];
@@ -744,6 +968,7 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
   let notionalUsd = null;
   let markPrice = lastPrice;
   let displaySL = activeSL;
+  let displayTP = activeTP !== null ? (isMt5Feed && posDir === -1 ? activeTP + curSpread : activeTP) : null;
   if (posDir !== 0 && activeEntry && activeQty) {
     if (isMt5Feed) {
       markPrice = posDir === 1 ? curBid : curAsk;
@@ -927,6 +1152,139 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
     total: buyChecks.length,
   };
 
+  // Real-time Manual Trade Advisor (Scores 0-100 + exact Spread-Adjusted SL, Dynamic/Target TP & Safe XM Lot)
+  const lastAtrVal = st.atr[lastIdx] || Math.abs(lastCandle.high - lastCandle.low) || (lastPrice * 0.003);
+  const buildManualPlan = (dir) => {
+    const isBuy = dir === 1;
+    const entryPx = isBuy ? curAsk : curBid;
+    const rawBidSl = isBuy ? liveBuySl : liveSellSl;
+    const mt5Sl = rawBidSl !== null && rawBidSl > 0
+      ? (isBuy ? rawBidSl : (isMt5Feed ? rawBidSl + curSpread : rawBidSl))
+      : null;
+    const trueSlDist = mt5Sl !== null ? (isBuy ? entryPx - mt5Sl : mt5Sl - entryPx) : 0;
+    const res = isBuy ? liveBuyRes : liveSellRes;
+    const maxSprd = Number(cfg.maxSpreadPctOfSl) || 20;
+    const rawSlDist = rawBidSl !== null ? (isBuy ? curBid - rawBidSl : rawBidSl - curBid) : 0;
+    const sprdShare = rawSlDist > 0
+      ? (isMt5Feed ? ((curSpread / (isBuy ? trueSlDist : rawSlDist)) * 100) : ((coinSpreadPct / ((rawSlDist / lastPrice) * 100)) * 100))
+      : 999;
+    const spreadOk = !cfg.useXmSpreadGuard || sprdShare <= maxSprd;
+    const riskOk = res.lots > 0 && res.risk !== null && res.risk <= cfg.maxLossUsd;
+
+    // Pick best Target TP (respecting selected Exit Mode: Dynamic Next Liquidity or Fixed R or 2R reference)
+    let tpPx = null;
+    let tpR = 0;
+    let tpTag = "";
+    if (trueSlDist > 0) {
+      if (effStTpMode === "fixed_r" && stTpR > 0) {
+        tpR = stTpR;
+        tpPx = isBuy ? entryPx + trueSlDist * tpR : entryPx - trueSlDist * tpR;
+        tpTag = `${tpR}R`;
+      } else {
+        const dyn = pickNextLiquidityTp(dir, entryPx, curSpread, trueSlDist, lastIdx);
+        if (dyn) {
+          tpPx = dyn.mt5Tp;
+          tpR = dyn.tpR;
+          tpTag = `Liq ${dyn.tpR}R`;
+        } else {
+          tpR = 2.0;
+          tpPx = isBuy ? entryPx + trueSlDist * 2.0 : entryPx - trueSlDist * 2.0;
+          tpTag = "2.0R";
+        }
+      }
+    }
+
+    // Weighted readiness score (0 - 100)
+    let score = 0;
+    const reasons = [];
+    const stAligned = lastTrend === dir;
+    const htfAligned = lastHtfTrend === dir;
+    const ema200Aligned = lastEma !== null && (isBuy ? lastPrice > lastEma : lastPrice < lastEma);
+    const ribbonAligned = lastEma21 !== null && lastEma50 !== null && (isBuy ? lastEma21 > lastEma50 : lastEma21 < lastEma50);
+    const diAligned = lastPdi !== null && lastMdi !== null && (isBuy ? lastPdi > lastMdi : lastMdi > lastPdi);
+    const liqR = isBuy ? buyLiqR : sellLiqR;
+    const nearOppLvl = isBuy ? nearestBsl : nearestSsl;
+
+    if (stAligned) {
+      score += 22;
+      reasons.push("ST");
+      const distFromSt = lastStLine !== null ? Math.abs(lastPrice - lastStLine) : Infinity;
+      if (distFromSt <= lastAtrVal * 2.2) score += 6; // Fresh / pullback proximity bonus (not overextended)
+    }
+    if (htfAligned) {
+      score += 20;
+      reasons.push(`HTF ${cfg.htfTf}`);
+    }
+    if (ema200Aligned) {
+      score += 10;
+      reasons.push("EMA200");
+    }
+    if (ribbonAligned) {
+      score += 8;
+      reasons.push("EMA21/50");
+    }
+    if (diAligned && lastAdx !== null) {
+      if (lastAdx >= 25) { score += 16; reasons.push(`ADX ${lastAdx.toFixed(0)}`); }
+      else if (lastAdx >= 20) { score += 12; reasons.push(`ADX ${lastAdx.toFixed(0)}`); }
+      else if (lastAdx >= 16) { score += 5; }
+      else { score -= 8; } // Chop penalty
+    } else if (lastAdx !== null && lastAdx < 16) {
+      score -= 10; // Dead range chop penalty
+    }
+
+    if (nearOppLvl === null || (liqR !== null && liqR >= 2.0)) {
+      score += 10;
+      reasons.push(nearOppLvl === null ? "OpenSky" : `Room ${liqR.toFixed(1)}R`);
+    } else if (liqR !== null && liqR >= 1.4) {
+      score += 6;
+    } else if (liqR !== null && liqR < 0.9) {
+      score -= 10; // Blocked by nearby liquidity wall
+    }
+
+    if (lastVwap !== null && (isBuy ? lastPrice > lastVwap : lastPrice < lastVwap)) score += 3;
+    if (lastMacdHist !== null && (isBuy ? lastMacdHist > 0 : lastMacdHist < 0)) score += 3;
+    if (lastRsi !== null) {
+      if (isBuy && lastRsi >= 45 && lastRsi <= 68) score += 4;
+      else if (!isBuy && lastRsi >= 32 && lastRsi <= 55) score += 4;
+      else if ((isBuy && lastRsi >= 75) || (!isBuy && lastRsi <= 25)) score -= 8; // Exhausted
+    }
+    if (volOk) score += 4;
+
+    if (!spreadOk) score -= 18;
+    if (!riskOk) score -= 18;
+    score = Math.max(0, Math.min(100, Math.round(score)));
+
+    const verdict =
+      score >= 70 && stAligned && (htfAligned || ema200Aligned) && spreadOk && riskOk ? "STRONG"
+      : score >= 56 && stAligned && spreadOk && riskOk ? "GOOD"
+      : "WAIT";
+
+    return {
+      symbol: cfg.symbol,
+      dir: isBuy ? "BUY" : "SELL",
+      score,
+      verdict,
+      stAligned,
+      htfAligned,
+      adx: lastAdx,
+      spreadOk,
+      riskOk,
+      entry: entryPx,
+      sl: mt5Sl,
+      tp: tpPx,
+      tpR,
+      tpTag,
+      lots: res.lots,
+      riskUsd: res.risk,
+      reasons: reasons.slice(0, 4),
+    };
+  };
+
+  const manualPlans = {
+    buy: buildManualPlan(1),
+    sell: buildManualPlan(-1),
+  };
+
   return {
     ready: true,
     symbol: cfg.symbol,
@@ -953,6 +1311,10 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
       liveAsk: curAsk,
       liveSpread: curSpread,
       activeTP,
+      displayTP,
+      activeTpR,
+      activeTpLabel,
+      stTpMode: effStTpMode,
       activeSlDist,
       activeQty,
       activeLots,
@@ -970,7 +1332,8 @@ export function runStrategyV2(candles, htfCandles, cfgInput = {}) {
       nearestSsl,
       lastSweepInfo,
       checks,
+      manualPlans,
     },
-    stats: { totalTrades, wins, losses, winRate, profitFactor, netPnl, skippedSignals },
+    stats: { totalTrades, wins, losses, winRate, profitFactor, netPnl, maxDrawdown, skippedSignals },
   };
 }

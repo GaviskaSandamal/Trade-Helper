@@ -43,6 +43,22 @@
         <option value="both">Filter: EMA200 + HTF</option>
         <option value="pure">Filter: Pure ST</option>
       </select>
+      <select id="tpPresetSelect" class="ctrl-select" aria-label="Target Profit / Exit Mode" title="Choose Trailing SL, Dynamic Liquidity/Climax, or Fixed R Target">
+        <option value="trail" selected>📐 Exit: Trail SL Only</option>
+        <option value="liq">🧲 Dynamic TP: Next Liquidity (BSL/SSL)</option>
+        <option value="climax">⚡ Dynamic Exit: Momentum Climax</option>
+        <option value="1.5">🎯 Fixed TP: 1.5R + Trail SL</option>
+        <option value="2">🎯 Fixed TP: 2.0R + Trail SL</option>
+        <option value="2.5">🎯 Fixed TP: 2.5R + Trail SL</option>
+        <option value="3">🎯 Fixed TP: 3.0R + Trail SL</option>
+        <option value="custom" style="display:none;">🎯 Fixed TP: Custom R</option>
+      </select>
+      <select id="rangeModeSelect" class="ctrl-select" aria-label="Live or Historical Backtest Range" title="Switch between Live Scanner and Historical Backtest from Oct 1 / Nov 1 / Dec 1">
+        <option value="live" selected>🟢 Live Scanner</option>
+        <option value="oct1">📅 Test: Oct 1 → Now</option>
+        <option value="nov1">📅 Test: Nov 1 → Now</option>
+        <option value="dec1">📅 Test: Dec 1 → Now</option>
+      </select>
     </div>
 
     <div class="actions">
@@ -72,6 +88,33 @@
   <!-- 6-Coin Live Scanner Strip -->
   <section id="scannerStrip" class="scanner-strip"></section>
 
+  <!-- Live Best Manual BUY vs SELL Advisor Buttons -->
+  <section id="manualAdvisorStrip" class="manual-advisor-strip" aria-label="Best Manual Trade Advisor">
+    <button type="button" id="btnBestManualBuy" class="advisor-btn advisor-btn-buy is-wait" title="Click to view chart &amp; copy exact Manual BUY levels">
+      <div class="adv-top">
+        <span class="adv-title">🟢 BEST MANUAL BUY</span>
+        <span id="bestBuyBadge" class="adv-badge">Scanning...</span>
+      </div>
+      <div class="adv-mid">
+        <strong id="bestBuyMain" class="adv-coin">Loading coins...</strong>
+        <span id="bestBuyReasons" class="adv-reasons">-</span>
+      </div>
+      <div id="bestBuyPlan" class="adv-plan">Lot: - | SL: - | TP: -</div>
+    </button>
+
+    <button type="button" id="btnBestManualSell" class="advisor-btn advisor-btn-sell is-wait" title="Click to view chart &amp; copy exact Manual SELL levels">
+      <div class="adv-top">
+        <span class="adv-title">🔴 BEST MANUAL SELL</span>
+        <span id="bestSellBadge" class="adv-badge">Scanning...</span>
+      </div>
+      <div class="adv-mid">
+        <strong id="bestSellMain" class="adv-coin">Loading coins...</strong>
+        <span id="bestSellReasons" class="adv-reasons">-</span>
+      </div>
+      <div id="bestSellPlan" class="adv-plan">Lot: - | SL: - | TP: -</div>
+    </button>
+  </section>
+
   <!-- Combined Portfolio Performance Strip -->
   <section class="stats-strip">
     <div class="stat-box">
@@ -82,7 +125,7 @@
     <div class="stat-box">
       <span class="stat-lbl">Profit Factor</span>
       <span id="statPF" class="stat-val">-</span>
-      <span class="stat-sub">ST Trail SL + BE+ 1R</span>
+      <span id="statExitSub" class="stat-sub">ST Trail SL + BE+ 1R</span>
     </div>
     <div class="stat-box">
       <span id="statPnlLabel" class="stat-lbl">Net PnL ($200 • SL ≤ $6)</span>
@@ -137,11 +180,14 @@
           </div>
           <div class="kv-row">
             <div><small>Trailing SL</small><strong id="ctSL">-</strong></div>
+            <div><small>Target TP</small><strong id="ctTP">-</strong></div>
+          </div>
+          <div class="kv-row">
             <div><small>Locked at SL</small><strong id="ctLocked">-</strong></div>
+            <div><small>Opened</small><strong id="ctOpened">-</strong></div>
           </div>
           <div class="kv-row" style="margin-bottom:0;">
-            <div><small>Position Size</small><strong id="ctSize">-</strong></div>
-            <div><small>Opened</small><strong id="ctOpened">-</strong></div>
+            <div style="grid-column: span 2;"><small>Position Size</small><strong id="ctSize">-</strong></div>
           </div>
           <div id="cardManualStRow" style="display:none; gap:6px; margin-top:9px;">
             <button type="button" id="btnCardManualSt5Sl" class="btn" style="flex:1; border-color:rgba(34,197,94,0.45); color:#86efac;">🛡️ Manual SL → 5m ST</button>
@@ -182,7 +228,7 @@
       <div class="card card-buy">
         <div class="card-head">
           <span class="card-title">SuperTrend Status (KivancOzbilgic)</span>
-          <span class="card-status">SL-Only</span>
+          <span id="stExitModeTag" class="card-status">SL-Only</span>
         </div>
         <div class="kv-row">
           <div><small>SuperTrend Trend</small><strong id="coinStDir">-</strong></div>
@@ -239,10 +285,11 @@
             </label>
             <label><input type="checkbox" id="cfg_useAdxFilter" /> ADX Chop Filter</label>
             <label>Min ADX <input type="number" id="cfg_adxMin" step="1" min="10" max="45" /></label>
+            <label><input type="checkbox" id="cfg_useStreakGuard" /> 2-Loss Cooldown Shield</label>
           </div>
         </div>
         <div class="cfg-section">
-          <h4>Position Sizing &amp; Max SL Loss Filter (No TP)</h4>
+          <h4>Position Sizing, Target TP &amp; Max SL Loss Filter</h4>
           <div class="cfg-grid">
             <label>Sizing Mode
               <select id="cfg_sizingMode" class="cfg-select">
@@ -253,6 +300,16 @@
             </label>
             <label>Max SL Loss Filter ($) <input type="number" id="cfg_maxLossUsd" step="0.5" min="0.5" /></label>
             <label id="cfg_usdRow">Fixed Size ($) <input type="number" id="cfg_positionSizeUsd" step="10" min="10" /></label>
+            <label>ST Exit / TP Mode
+              <select id="cfg_stTpMode" class="cfg-select">
+                <option value="trail">Trail SL Only</option>
+                <option value="liq">Dynamic Liquidity (BSL/SSL)</option>
+                <option value="climax">Dynamic Momentum Climax</option>
+                <option value="fixed_r">Fixed R:R Target + Trail</option>
+              </select>
+            </label>
+            <label>Fixed TP (R) <input type="number" id="cfg_stTpR" step="0.25" min="0" max="15" /></label>
+            <label>Min Liq TP (R) <input type="number" id="cfg_liqTpMinR" step="0.1" min="0.8" max="5" /></label>
             <label><input type="checkbox" id="cfg_useBe" /> Auto Move SL to BE+</label>
             <label>BE+ Trigger (R) <input type="number" id="cfg_beTriggerR" step="0.1" min="0.5" /></label>
             <label>BE+ Lock Offset (R) <input type="number" id="cfg_beLockR" step="0.05" min="0" /></label>
@@ -292,7 +349,7 @@
             <label><input type="checkbox" id="cfg_mt5Be" /> Auto Move SL → BE+</label>
             <label><input type="checkbox" id="cfg_mt5Trail" /> Auto Trail SL</label>
             <label><input type="checkbox" id="cfg_mt5Close" /> Auto Close on Flip</label>
-            <label><input type="checkbox" id="cfg_mt5PerCoin" /> Per-Coin 5m Presets (BTC: EMA200, ETH: ST×3.5)</label>
+            <label><input type="checkbox" id="cfg_mt5PerCoin" /> 5m Pro Presets (BTC: ST+Liq, ETH/Alts: ADX≥25 + EMA200)</label>
           </div>
           <div id="mt5ConnInfo" style="font-size:0.74rem; color:#94a3b8;">MT5 Bridge: Waiting for SuperTrendV2_XM_Bridge EA on MT5...</div>
         </div>
@@ -439,6 +496,6 @@
     </div>
   </div>
 
-  <script type="module" src="./js/app_v2.js?v=26"></script>
+  <script type="module" src="./js/app_v2.js?v=32"></script>
 </body>
 </html>

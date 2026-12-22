@@ -1,5 +1,5 @@
-const CACHE_NAME = "hl-supertrend-v2-26";
-const ASSETS = ["./", "./index.html", "./styles.css", "./manifest.json", "./icon.svg", "./js/app_v2.js", "./js/binance_multi.js", "./js/strategy_v2.js", "./js/alerts.js"];
+const CACHE_NAME = "hl-supertrend-v2-32";
+const ASSETS = ["./", "./index.html", "./styles.css", "./manifest.json", "./icon.svg", "./js/app_v2.js", "./js/binance_multi.js", "./js/strategy_v2.js", "./js/alerts.js", "./js/history_loader.js"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE_NAME).then((c) => c.addAll(ASSETS)));

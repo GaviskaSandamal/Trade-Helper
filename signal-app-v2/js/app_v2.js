@@ -1,5 +1,6 @@
-import { MultiCoinBinanceFeed } from "./binance_multi.js?v=26";
-import { DEFAULT_COIN_LOTS, DEFAULT_CONFIG_V2, DEFAULT_XM_CONTRACT_SIZES, DEFAULT_XM_SPREAD_PCT, SCANNER_SYMBOLS, runStrategyV2 } from "./strategy_v2.js?v=26";
+import { MultiCoinBinanceFeed } from "./binance_multi.js?v=32";
+import { DEFAULT_COIN_LOTS, DEFAULT_CONFIG_V2, DEFAULT_XM_CONTRACT_SIZES, DEFAULT_XM_SPREAD_PCT, SCANNER_SYMBOLS, runStrategyV2 } from "./strategy_v2.js?v=32";
+import { getRangeStartUnixSec, loadHistoricalPortfolio } from "./history_loader.js?v=32";
 import { alerts } from "./alerts.js";
 
 const STORAGE_KEY = "st_v2_config";
@@ -127,7 +128,7 @@ async function pollMt5Status() {
     }).join("|");
     const telemetryChanged = quoteParts !== lastMt5TelemetrySig;
     lastMt5TelemetrySig = quoteParts;
-    if ((fillsChanged || telemetryChanged) && lastData && Object.keys(lastData).length) {
+    if (historyRangeMode === "live" && (fillsChanged || telemetryChanged) && lastData && Object.keys(lastData).length) {
       applyLiveQuotesToCandles();
       recomputeAndRender(lastData, null);
     }
@@ -170,8 +171,10 @@ async function sendMt5CommandForEvent(ev) {
   if (feedSource !== "XM_MT5") return;
   let action = null;
   let sl = ev.sl || 0;
+  let tp = 0;
   if ((ev.type === "BUY" || ev.type === "SELL") && mt5Config.tradeEntry) {
     action = ev.type === "BUY" ? "OPEN_BUY" : "OPEN_SELL";
+    tp = Number(ev.mt5Tp ?? ev.tp) || 0;
   } else if (ev.type === "TP1" && mt5Config.tradeBe) {
     action = "MODIFY_SL";
     sl = ev.price || 0;
@@ -191,7 +194,7 @@ async function sendMt5CommandForEvent(ev) {
         action,
         symbol: ev.symbol,
         sl,
-        tp: 0,
+        tp,
         riskUsd: mt5Config.maxRiskUsd || config.maxLossUsd || 6.0,
         feedSource,
         eventTime: ev.time || 0,
@@ -266,7 +269,7 @@ async function sendNtfyAlertForEvent(ev) {
   const lotPart = ev.lots ? ` ${Number(ev.lots.toFixed(4))} lot` : "";
   const actionLine =
     ev.type === "BUY" || ev.type === "SELL"
-      ? `XM Action: Open ${ev.type}${lotPart} on ${ev.symbol} & set SL`
+      ? `XM Action: Open ${ev.type}${lotPart} on ${ev.symbol} & set SL${ev.tpR > 0 ? ` / TP (${ev.tpR}R)` : ""}`
       : ev.type === "TP1"
         ? `XM Action: Move SL to ${fmtPx(ev.price)} (BE+ Locked)`
         : ev.type === "SL_ADJ"
@@ -377,11 +380,14 @@ function loadConfig() {
         }
       }
     }
-    // Auto-migrate v2 -> v3 -> v6 -> v7 -> v8 (Session Filter 12-24 UTC)
+    // Auto-migrate v2 -> v3 -> v6 -> v7 -> v8 -> v9 (5m Pro Multi-Month Profit Setup)
     const upgradeV3 = (saved.sizingVersion || 1) < 3;
     const upgradeV6 = (saved.sizingVersion || 1) < 6;
     const upgradeV7 = (saved.sizingVersion || 1) < 7;
     const upgradeV8 = (saved.sizingVersion || 1) < 8;
+    const upgradeV9 = (saved.sizingVersion || 1) < 9;
+    const upgradeV10 = (saved.sizingVersion || 1) < 10;
+    const curTf = saved.tf || DEFAULT_CONFIG_V2.tf;
     return {
       ...DEFAULT_CONFIG_V2,
       ...saved,
@@ -389,7 +395,22 @@ function loadConfig() {
       ...(upgradeV6 ? { stMult: 3.0, beTriggerR: 1.0, liqTpR: 2.0, useEma200: false } : {}),
       ...(upgradeV7 ? { useVolConfirm: true, volMult: 1.5 } : {}),
       ...(upgradeV8 ? { useSessionFilter: true, sessionStartUtc: 12, sessionEndUtc: 24, useAdxFilter: false, adxMin: 20 } : {}),
-      sizingVersion: 8,
+      ...(upgradeV9 || upgradeV10
+        ? {
+            useVolConfirm: true,
+            volMult: 1.5,
+            useSessionFilter: true,
+            sessionStartUtc: 12,
+            sessionEndUtc: 24,
+            useStreakGuard: true,
+            maxLossStreak: 2,
+            streakCooldownBars: 24,
+            liqTpR: 2.5,
+            stTpMode: "liq",
+            ...(curTf === "5m" ? { strategyMode: "both", useEma200: true, useHtfSt: true } : {}),
+          }
+        : {}),
+      sizingVersion: 10,
       coinLots,
       xmContractSizes,
     };
@@ -415,6 +436,11 @@ let deferredInstallPrompt = null;
 const syncedTradeSigs = new Map();
 let tradeSyncInFlight = false;
 let totalSavedTradesOnDisk = 0;
+let bestManualBuyPlan = null;
+let bestManualSellPlan = null;
+let previewManualPlan = null; // { symbol, dir, entry, sl, tp, tpTag, lots, score } drawn on chart when clicked
+let historyRangeMode = "live"; // "live" | "oct1" | "nov1" | "dec1"
+let histLoadToken = 0;
 
 // ============================================================================
 // TradingView Lightweight Charts Setup (Candles + SuperTrend Up/Dn + EMA 200)
@@ -501,13 +527,71 @@ function showToast(ev) {
 // ============================================================================
 // Render All 6 Coins + Active Chart
 // ============================================================================
+// 3-Month Verified (Oct–Dec) 5m Pro Per-Coin Presets:
+// - BTC: ST(10,3.0) + Liquidity Sweep (2.5R) + EMA200 + 15m HTF
+// - ETH & Alts: Anti-Chop ST(14,3.0) + ADX >= 25 + Vol 1.8x + EMA200 + 15m HTF (eliminates Nov ETH chop drawdown!)
 const MT5_PER_COIN_5M_PRESETS = {
-  BTCUSDT: { useEma200: true },
-  ETHUSDT: { stMult: 3.5, useEma200: false },
+  BTCUSDT: {
+    useEma200: true,
+    useHtfSt: true,
+    stPeriod: 10,
+    stMult: 3.0,
+    volMult: 1.5,
+    maxSpreadPctOfSl: 20,
+  },
+  ETHUSDT: {
+    strategyMode: "supertrend",
+    stPeriod: 14,
+    stMult: 3.0,
+    useEma200: true,
+    useHtfSt: true,
+    useVolConfirm: true,
+    volMult: 1.8,
+    useAdxFilter: true,
+    adxMin: 25,
+    maxSpreadPctOfSl: 18,
+  },
+  SOLUSDT: {
+    strategyMode: "supertrend",
+    stPeriod: 14,
+    stMult: 3.0,
+    useEma200: true,
+    useHtfSt: true,
+    useVolConfirm: true,
+    volMult: 1.8,
+    useAdxFilter: true,
+    adxMin: 25,
+    maxSpreadPctOfSl: 20,
+  },
+  XRPUSDT: {
+    strategyMode: "supertrend",
+    stPeriod: 14,
+    stMult: 3.0,
+    useEma200: true,
+    useHtfSt: true,
+    useVolConfirm: true,
+    volMult: 1.8,
+    useAdxFilter: true,
+    adxMin: 25,
+    maxSpreadPctOfSl: 20,
+  },
+  DOGEUSDT: {
+    strategyMode: "supertrend",
+    stPeriod: 14,
+    stMult: 3.0,
+    useEma200: true,
+    useHtfSt: true,
+    useVolConfirm: true,
+    volMult: 1.8,
+    useAdxFilter: true,
+    adxMin: 25,
+    maxSpreadPctOfSl: 20,
+  },
 };
 
 function getEffectiveConfigForFeed(sym, feedSource) {
   const isMt5 = feedSource === "XM_MT5";
+  const isHistBacktest = feedSource === "HIST_BACKTEST";
   const q = mt5Quotes[sym] || lastData?.[sym]?.quote || null;
   const liveCs = q?.contractSize > 0 ? q.contractSize : (Number(config.xmContractSizes?.[sym]) || DEFAULT_XM_CONTRACT_SIZES[sym] || 1);
   const pointValuePerLot = (q?.tickSize > 0 && q?.tickValue > 0) ? (q.tickValue / q.tickSize) : liveCs;
@@ -517,23 +601,27 @@ function getEffectiveConfigForFeed(sym, feedSource) {
   const xmContractSizes = { ...(config.xmContractSizes || DEFAULT_XM_CONTRACT_SIZES), [sym]: liveCs };
   const xmSpreadPct = { ...(config.xmSpreadPct || DEFAULT_XM_SPREAD_PCT), [sym]: liveSpreadPct };
 
-  if (isMt5) {
-    const preset = mt5Config.perCoinPresets !== false && config.tf === "5m" ? (MT5_PER_COIN_5M_PRESETS[sym] || {}) : {};
+  if (isMt5 || isHistBacktest) {
+    const use5mPreset = mt5Config.perCoinPresets !== false && config.tf === "5m";
+    const preset = use5mPreset ? (MT5_PER_COIN_5M_PRESETS[sym] || {}) : {};
+    const rangeStartSec = isHistBacktest ? getRangeStartUnixSec(historyRangeMode) : 0;
+    const baseMaxSpread = mt5Config.enabled && Number(mt5Config.maxSpreadPctOfSl) > 0 ? Number(mt5Config.maxSpreadPctOfSl) : config.maxSpreadPctOfSl;
     return {
       ...config,
       ...preset,
       symbol: sym,
       isMt5Feed: true,
-      liveBid: q?.bid || 0,
-      liveAsk: q?.ask || 0,
-      liveSpreadAbs: q?.bid > 0 && q?.ask >= q.bid ? (q.ask - q.bid) : -1,
+      liveBid: isHistBacktest ? 0 : (q?.bid || 0),
+      liveAsk: isHistBacktest ? 0 : (q?.ask || 0),
+      liveSpreadAbs: isHistBacktest ? -1 : (q?.bid > 0 && q?.ask >= q.bid ? (q.ask - q.bid) : -1),
       pointValuePerLot,
       xmContractSizes,
       xmSpreadPct,
       feePct: 0,
       useXmSpreadGuard: config.useXmSpreadGuard !== false,
       maxLossUsd: mt5Config.enabled && Number(mt5Config.maxRiskUsd) > 0 ? Number(mt5Config.maxRiskUsd) : config.maxLossUsd,
-      maxSpreadPctOfSl: mt5Config.enabled && Number(mt5Config.maxSpreadPctOfSl) > 0 ? Number(mt5Config.maxSpreadPctOfSl) : config.maxSpreadPctOfSl,
+      maxSpreadPctOfSl: preset.maxSpreadPctOfSl ?? baseMaxSpread,
+      tradeFromTime: rangeStartSec,
     };
   }
   return {
@@ -589,6 +677,7 @@ function applyXmFillToState(sym, r) {
     }
     if (livePos.tp > 0) {
       st.activeTP = livePos.tp;
+      st.displayTP = livePos.tp;
     }
     const calcPnl = (pDir === 1 ? markPx - livePos.openPrice : livePos.openPrice - markPx) * livePos.lots * ptVal;
     st.openPnl = Number.isFinite(livePos.netProfit) ? livePos.netProfit : calcPnl;
@@ -657,13 +746,16 @@ function recomputeAndRender(data, updatedSym) {
     const d = data[sym];
     if (!d || !d.candles.length) continue;
     resultsBySym[sym] = runStrategyV2(d.candles, d.htfCandles, getEffectiveConfigForFeed(sym, d.source));
-    if (d.source === "XM_MT5" || (mt5Connected && mt5Positions[sym])) applyXmFillToState(sym, resultsBySym[sym]);
+    if (historyRangeMode === "live" && (d.source === "XM_MT5" || (mt5Connected && mt5Positions[sym]))) {
+      applyXmFillToState(sym, resultsBySym[sym]);
+    }
   }
 
   let totTrades = 0, totWins = 0, totLosses = 0, totPnl = 0, totGrossP = 0, totGrossL = 0;
   let totOpenPnl = 0;
   let openTrades = [];
   let allEvents = [];
+  let allClosedChron = [];
   for (const sym of SCANNER_SYMBOLS) {
     const r = resultsBySym[sym];
     if (!r || !r.ready) continue;
@@ -685,10 +777,18 @@ function recomputeAndRender(data, updatedSym) {
     for (const t of r.trades) {
       if (t.pnl > 0) totGrossP += t.pnl;
       else totGrossL += Math.abs(t.pnl);
+      allClosedChron.push(t);
     }
     allEvents = allEvents.concat(r.events);
   }
   allEvents.sort((a, b) => b.time - a.time);
+  allClosedChron.sort((a, b) => (a.exitTime || 0) - (b.exitTime || 0));
+  let portEq = 0, portPeak = 0, portMaxDd = 0;
+  for (const t of allClosedChron) {
+    portEq += t.pnl;
+    if (portEq > portPeak) portPeak = portEq;
+    if (portPeak - portEq > portMaxDd) portMaxDd = portPeak - portEq;
+  }
 
   const combWR = totTrades > 0 ? (totWins / totTrades) * 100 : 0;
   const combPF = totGrossL > 0 ? totGrossP / totGrossL : totGrossP > 0 ? 99.9 : 0;
@@ -696,6 +796,24 @@ function recomputeAndRender(data, updatedSym) {
   document.getElementById("statWinRate").textContent = totTrades > 0 ? `${combWR.toFixed(1)}%` : "0%";
   document.getElementById("statTrades").textContent = `${totWins}W / ${totLosses}L (${totTrades} • 6 Coins)`;
   document.getElementById("statPF").textContent = totTrades > 0 ? combPF.toFixed(2) : "-";
+  const curStTp = Number(config.stTpR) || 0;
+  const curTpMode = config.stTpMode || (curStTp > 0 ? "fixed_r" : "trail");
+  const exitSubEl = document.getElementById("statExitSub");
+  if (exitSubEl) {
+    exitSubEl.textContent =
+      curTpMode === "liq" ? `🧲 Next Liq TP (≥${config.liqTpMinR || 1.25}R) + Trail`
+      : curTpMode === "climax" ? "⚡ Momentum Climax + ST Trail"
+      : curTpMode === "fixed_r" && curStTp > 0 ? `🎯 TP ${curStTp}R + ST Trail + BE+`
+      : `ST Trail SL + BE+ ${config.beTriggerR}R`;
+  }
+  const stTagEl = document.getElementById("stExitModeTag");
+  if (stTagEl) {
+    stTagEl.textContent =
+      curTpMode === "liq" ? "🧲 Liq Pool TP"
+      : curTpMode === "climax" ? "⚡ Climax + Trail"
+      : curTpMode === "fixed_r" && curStTp > 0 ? `🎯 TP ${curStTp}R + Trail`
+      : "Trail SL-Only";
+  }
   document.getElementById("statPnlLabel").textContent =
     config.sizingMode === "risk"
       ? `Net PnL (Auto Risk $${config.maxLossUsd}/Trade)`
@@ -706,10 +824,11 @@ function recomputeAndRender(data, updatedSym) {
   pnlEl.textContent = fmtUsd(totPnl);
   pnlEl.className = `stat-val ${totPnl >= 0 ? "up" : "down"}`;
   const statOpenEl = document.getElementById("statOpenPnl");
+  const ddSuffix = totTrades > 0 ? ` • Max DD: $${portMaxDd.toFixed(2)}` : "";
   if (openTrades.length > 0) {
-    statOpenEl.innerHTML = `Open: <b class="${totOpenPnl >= 0 ? "up" : "down"}">${fmtUsd(totOpenPnl)}</b> (${openTrades.length} active)`;
+    statOpenEl.innerHTML = `Open: <b class="${totOpenPnl >= 0 ? "up" : "down"}">${fmtUsd(totOpenPnl)}</b> (${openTrades.length})${ddSuffix}`;
   } else {
-    statOpenEl.textContent = "Open: $0.00 (0 active)";
+    statOpenEl.textContent = `Open: $0.00${ddSuffix}`;
   }
 
   // All Open Trades Mini-List inside Current Trade Profit Card
@@ -781,12 +900,15 @@ function recomputeAndRender(data, updatedSym) {
   scannerEl.querySelectorAll(".coin-chip").forEach((btn) => {
     btn.addEventListener("click", () => {
       activeSymbol = btn.dataset.sym;
+      if (previewManualPlan && previewManualPlan.symbol !== activeSymbol) previewManualPlan = null;
       config.symbol = activeSymbol;
       localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
       renderActiveCoin(true);
       recomputeAndRender(lastData, null);
     });
   });
+
+  renderManualAdvisorButtons();
 
   // Signal Feed
   const feedEl = document.getElementById("signalFeed");
@@ -832,7 +954,7 @@ function recomputeAndRender(data, updatedSym) {
       if (newlySeededSyms.has(ev.symbol)) continue;
       const symCandles = lastData?.[ev.symbol]?.candles;
       const latestBarTime = symCandles?.length ? symCandles[symCandles.length - 1].time : 0;
-      const isFreshLiveBar = latestBarTime > 0 && ev.time > 0 && (latestBarTime - ev.time) <= tfSec * 2;
+      const isFreshLiveBar = historyRangeMode === "live" && latestBarTime > 0 && ev.time > 0 && (latestBarTime - ev.time) <= tfSec * 2;
       if (!isFreshLiveBar) continue;
 
       alerts.notify(`${ev.type} • ${ev.symbol} (${config.tf})`, ev.msg, ev.type);
@@ -851,7 +973,7 @@ function recomputeAndRender(data, updatedSym) {
 }
 
 async function syncTradesToFile() {
-  if (tradeSyncInFlight) return;
+  if (tradeSyncInFlight || historyRangeMode !== "live") return;
   const toSync = [];
   for (const sym of SCANNER_SYMBOLS) {
     const r = resultsBySym[sym];
@@ -976,15 +1098,37 @@ function renderActiveCoin(fit) {
 
   clearPriceLines();
   const st = r.state;
-  if (config.strategyMode === "liquidity" || config.strategyMode === "both") {
+  const curTpMode = config.stTpMode || (Number(config.stTpR) > 0 ? "fixed_r" : "trail");
+  if (config.strategyMode === "liquidity" || config.strategyMode === "both" || curTpMode === "liq") {
     if (st.nearestBsl !== null) addPriceLine(st.nearestBsl, "BSL (SELL LIQ)", "#f59e0b", LightweightCharts.LineStyle.Dotted, 1);
     if (st.nearestSsl !== null) addPriceLine(st.nearestSsl, "SSL (BUY LIQ)", "#06b6d4", LightweightCharts.LineStyle.Dotted, 1);
   }
   const shownSL = st.displaySL ?? st.activeSL;
+  const shownTP = st.displayTP ?? st.activeTP;
   if (st.posDir !== 0) {
     addPriceLine(st.activeEntry, st.activeSource === "LIQ" ? "LIQ ENTRY" : (st.xmLivePos ? "XM ENTRY" : "ENTRY"), "#94a3b8", LightweightCharts.LineStyle.Dashed, 1);
     addPriceLine(shownSL, st.beHit ? "BE+ / TRAIL SL" : (st.activeSource === "LIQ" ? "LIQ SL" : "ST SL"), st.beHit ? "#06b6d4" : "#ef4444", LightweightCharts.LineStyle.Solid, 2);
-    if (st.activeTP !== null) addPriceLine(st.activeTP, `LIQ TP (${config.liqTpR}R)`, "#22c55e", LightweightCharts.LineStyle.Dashed, 2);
+    if (shownTP !== null && shownTP > 0) {
+      const tpLbl = st.activeSource === "LIQ"
+        ? `LIQ TP (${config.liqTpR}R)`
+        : st.activeTpLabel
+          ? `${st.activeTpLabel} (${st.activeTpR || config.stTpR}R)`
+          : (Number(config.stTpR) > 0 ? `TARGET TP (${config.stTpR}R)` : "XM TP");
+      addPriceLine(shownTP, tpLbl, "#22c55e", LightweightCharts.LineStyle.Dashed, 2);
+    }
+  } else if (previewManualPlan && previewManualPlan.symbol === activeSymbol) {
+    // Draw live suggested Manual Entry / Safe SL / Target TP lines when user clicks a Best Manual button
+    const liveP = previewManualPlan.dir === "BUY" ? st.manualPlans?.buy : st.manualPlans?.sell;
+    const mp = liveP || previewManualPlan;
+    if (mp.entry > 0) {
+      addPriceLine(mp.entry, `MANUAL ${mp.dir} ENTRY`, "#38bdf8", LightweightCharts.LineStyle.Dashed, 1);
+    }
+    if (mp.sl > 0) {
+      addPriceLine(mp.sl, `MANUAL SAFE SL`, "#ef4444", LightweightCharts.LineStyle.Solid, 2);
+    }
+    if (mp.tp > 0) {
+      addPriceLine(mp.tp, `MANUAL TP (${mp.tpTag || "2R"})`, "#22c55e", LightweightCharts.LineStyle.Dashed, 2);
+    }
   }
 
   // Position Badge & Top Strip Current Trade Profit
@@ -1054,7 +1198,24 @@ function renderActiveCoin(fit) {
     const ctCurr = document.getElementById("ctCurrent");
     ctCurr.textContent = `$${fmtPx(st.markPrice ?? r.lastPrice)}`;
     ctCurr.className = isProfit ? "up" : "down";
-    document.getElementById("ctSL").textContent = `$${fmtPx(shownSL)}`;
+    document.getElementById("ctSL").textContent = shownSL ? `$${fmtPx(shownSL)}` : "-";
+    const ctTpEl = document.getElementById("ctTP");
+    if (ctTpEl) {
+      if (shownTP && shownTP > 0) {
+        const rSuffix = st.activeTpR > 0 ? ` (${st.activeTpR}R)` : "";
+        ctTpEl.textContent = `$${fmtPx(shownTP)}${rSuffix}`;
+        ctTpEl.className = "up";
+      } else if (curTpMode === "climax") {
+        ctTpEl.textContent = "⚡ Climax Watch";
+        ctTpEl.className = "txt-aqua";
+      } else if (curTpMode === "liq") {
+        ctTpEl.textContent = "Open Sky (Trail)";
+        ctTpEl.className = "txt-aqua";
+      } else {
+        ctTpEl.textContent = "Trail Only";
+        ctTpEl.className = "";
+      }
+    }
 
     const ctLocked = document.getElementById("ctLocked");
     if (st.lockedPnl !== null) {
@@ -1154,25 +1315,167 @@ function renderActiveCoin(fit) {
   if (fit) chart.timeScale().fitContent();
 }
 
+function renderManualAdvisorButtons() {
+  const buyBtn = document.getElementById("btnBestManualBuy");
+  const sellBtn = document.getElementById("btnBestManualSell");
+  if (!buyBtn || !sellBtn) return;
+
+  const buyCands = [];
+  const sellCands = [];
+  for (const sym of SCANNER_SYMBOLS) {
+    const mp = resultsBySym[sym]?.state?.manualPlans;
+    if (!mp) continue;
+    if (mp.buy) buyCands.push(mp.buy);
+    if (mp.sell) sellCands.push(mp.sell);
+  }
+  if (!buyCands.length && !sellCands.length) return;
+
+  const rankFn = (a, b) => {
+    const vRank = (v) => (v === "STRONG" ? 2 : v === "GOOD" ? 1 : 0);
+    if (vRank(b.verdict) !== vRank(a.verdict)) return vRank(b.verdict) - vRank(a.verdict);
+    return b.score - a.score;
+  };
+  buyCands.sort(rankFn);
+  sellCands.sort(rankFn);
+
+  const topBuy = buyCands[0] || null;
+  const topSell = sellCands[0] || null;
+  bestManualBuyPlan = topBuy;
+  bestManualSellPlan = topSell;
+
+  const buyValid = topBuy && topBuy.verdict !== "WAIT";
+  const sellValid = topSell && topSell.verdict !== "WAIT";
+  let winnerDir = "NONE";
+  if (buyValid && (!sellValid || topBuy.score >= topSell.score)) winnerDir = "BUY";
+  else if (sellValid) winnerDir = "SELL";
+
+  const applyBtnUi = (btn, plan, dir, badgeId, mainId, reasonsId, planId) => {
+    if (!plan) return;
+    const isWinner = winnerDir === dir;
+    const isGood = plan.verdict !== "WAIT";
+    btn.classList.toggle("is-winner", isWinner);
+    btn.classList.toggle("is-good", isGood && !isWinner);
+    btn.classList.toggle("is-wait", !isGood);
+
+    const badgeEl = document.getElementById(badgeId);
+    const mainEl = document.getElementById(mainId);
+    const reasonsEl = document.getElementById(reasonsId);
+    const planEl = document.getElementById(planId);
+
+    const coinShort = plan.symbol.replace("USDT", "");
+    if (badgeEl) {
+      if (isWinner) {
+        badgeEl.textContent = `★ BEST NOW: ${dir} • ${plan.score}%`;
+      } else if (isGood) {
+        badgeEl.textContent = `✅ READY • ${plan.score}%`;
+      } else {
+        const warn = !plan.spreadOk ? "SPREAD WIDE" : !plan.riskOk ? "RISK HIGH" : (plan.adx !== null && plan.adx < 18 ? "CHOP / WAIT" : "WAIT");
+        badgeEl.textContent = `⚠️ ${warn} • ${plan.score}%`;
+      }
+    }
+    if (mainEl) {
+      mainEl.textContent = `${coinShort} @ $${fmtPx(plan.entry)}`;
+    }
+    if (reasonsEl) {
+      reasonsEl.textContent = plan.reasons.length
+        ? plan.reasons.join(" • ")
+        : (plan.adx !== null ? `ADX ${plan.adx.toFixed(0)} (No Trend)` : "Low Confirmation");
+    }
+    if (planEl) {
+      const lotStr = plan.lots > 0 ? `${Number(plan.lots.toFixed(2))}L` : "MinLot>Risk";
+      const riskStr = plan.riskUsd !== null ? ` ($${plan.riskUsd.toFixed(1)})` : "";
+      const slStr = plan.sl > 0 ? `$${fmtPx(plan.sl)}` : "-";
+      const tpStr = plan.tp > 0 ? `$${fmtPx(plan.tp)} (${plan.tpTag})` : "-";
+      planEl.textContent = `Lot: ${lotStr}${riskStr} | SL: ${slStr} | TP: ${tpStr}`;
+    }
+  };
+
+  applyBtnUi(buyBtn, topBuy, "BUY", "bestBuyBadge", "bestBuyMain", "bestBuyReasons", "bestBuyPlan");
+  applyBtnUi(sellBtn, topSell, "SELL", "bestSellBadge", "bestSellMain", "bestSellReasons", "bestSellPlan");
+}
+
+function handleManualAdvisorClick(dir) {
+  const plan = dir === "BUY" ? bestManualBuyPlan : bestManualSellPlan;
+  if (!plan) return;
+  activeSymbol = plan.symbol;
+  config.symbol = activeSymbol;
+  previewManualPlan = plan;
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+  renderActiveCoin(true);
+  recomputeAndRender(lastData, null);
+
+  const coinXm = plan.symbol.replace("USDT", "USD");
+  const lotStr = plan.lots > 0 ? Number(plan.lots.toFixed(2)) : 0.01;
+  const summary = `${coinXm} ${plan.dir} @ ${fmtPx(plan.entry)} | Lot: ${lotStr} | SL: ${fmtPx(plan.sl)} | TP: ${fmtPx(plan.tp)} (${plan.tpTag})`;
+  try { navigator.clipboard?.writeText(summary); } catch (_) {}
+
+  const warnPrefix = plan.verdict === "WAIT" ? "⚠️ [WAIT / LOW SCORE] " : `★ [BEST MANUAL ${plan.dir} • ${plan.score}%] `;
+  showToast({
+    type: plan.verdict === "WAIT" ? "SL_ADJ" : plan.dir,
+    symbol: plan.symbol,
+    time: Math.floor(Date.now() / 1000),
+    msg: `${warnPrefix}${summary} (Chart lines shown & copied!)`,
+  });
+}
+
+document.getElementById("btnBestManualBuy")?.addEventListener("click", () => handleManualAdvisorClick("BUY"));
+document.getElementById("btnBestManualSell")?.addEventListener("click", () => handleManualAdvisorClick("SELL"));
+
 // ============================================================================
-// Feed & Controls
+// Feed & Controls (Live Real-Time + Oct 1 / Nov 1 / Dec 1 Historical Backtest)
 // ============================================================================
-function startFeed() {
-  if (feed) feed.stop();
+async function startFeed() {
+  if (feed) {
+    feed.stop();
+    feed = null;
+  }
+  const myToken = ++histLoadToken;
   historyInitialized = false;
   knownEventIds.clear();
   initializedSymSources.clear();
   resultsBySym = {};
+
+  const setWs = (state, detail) => {
+    const dot = document.getElementById("wsDot");
+    const txt = document.getElementById("wsText");
+    if (dot) dot.className = `dot ${state === "LIVE" ? "dot-live" : state === "ERROR" ? "dot-err" : "dot-wait"}`;
+    if (txt) txt.textContent = detail;
+  };
+
+  if (historyRangeMode !== "live") {
+    const startSec = getRangeStartUnixSec(historyRangeMode);
+    const labelMap = { oct1: "Oct 1", nov1: "Nov 1", dec1: "Dec 1" };
+    const startLbl = labelMap[historyRangeMode] || "Oct 1";
+    try {
+      const histData = await loadHistoricalPortfolio({
+        symbols: SCANNER_SYMBOLS,
+        tf: config.tf,
+        htfTf: config.htfTf,
+        startSec,
+        onStatus: (st, msg) => {
+          if (myToken === histLoadToken) setWs(st, msg);
+        },
+      });
+      if (myToken !== histLoadToken) return;
+      const sampleBars = histData[activeSymbol]?.candles?.length || histData[SCANNER_SYMBOLS[0]]?.candles?.length || 0;
+      setWs("LIVE", `📅 BACKTEST: ${startLbl} → Now • ${sampleBars.toLocaleString()} (${config.tf}) bars/coin • XM Spread Applied`);
+      recomputeAndRender(histData, null);
+    } catch (err) {
+      if (myToken !== histLoadToken) return;
+      setWs("ERROR", `Backtest load failed: ${err.message}`);
+    }
+    return;
+  }
+
   feed = new MultiCoinBinanceFeed({
     symbols: SCANNER_SYMBOLS,
     tf: config.tf,
     htfTf: config.htfTf,
     refreshSec,
-    onStatus: (state, detail) => {
-      document.getElementById("wsDot").className = `dot ${state === "LIVE" ? "dot-live" : state === "ERROR" ? "dot-err" : "dot-wait"}`;
-      document.getElementById("wsText").textContent = detail;
+    onStatus: setWs,
+    onUpdate: (data, sym) => {
+      if (historyRangeMode === "live") recomputeAndRender(data, sym);
     },
-    onUpdate: (data, sym) => recomputeAndRender(data, sym),
   });
   feed.start();
 }
@@ -1180,11 +1483,70 @@ function startFeed() {
 const tfSel = document.getElementById("tfSelect");
 const modeSel = document.getElementById("strategyModeSelect");
 const filterSel = document.getElementById("filterPresetSelect");
+const tpPresetSel = document.getElementById("tpPresetSelect");
+const rangeModeSel = document.getElementById("rangeModeSelect");
 const refreshSel = document.getElementById("refreshSelect");
 tfSel.value = config.tf;
 modeSel.value = config.strategyMode || "supertrend";
 filterSel.value = config.useEma200 && config.useHtfSt ? "both" : config.useHtfSt ? "htf" : config.useEma200 ? "ema200" : "pure";
 refreshSel.value = String(refreshSec);
+
+function syncRangeSelectStyle() {
+  if (!rangeModeSel) return;
+  const isBt = historyRangeMode !== "live";
+  rangeModeSel.style.borderColor = isBt ? "#facc15" : "";
+  rangeModeSel.style.color = isBt ? "#fef08a" : "";
+}
+rangeModeSel?.addEventListener("change", () => {
+  historyRangeMode = rangeModeSel.value || "live";
+  syncRangeSelectStyle();
+  startFeed();
+});
+
+function syncTpPresetSelect() {
+  if (!tpPresetSel) return;
+  const v = Number(config.stTpR) || 0;
+  const m = config.stTpMode || (v > 0 ? "fixed_r" : "trail");
+  const customOpt = tpPresetSel.querySelector('option[value="custom"]');
+  if (m === "trail" || (m === "fixed_r" && !(v > 0))) {
+    if (customOpt) customOpt.style.display = "none";
+    tpPresetSel.value = "trail";
+  } else if (m === "liq" || m === "climax") {
+    if (customOpt) customOpt.style.display = "none";
+    tpPresetSel.value = m;
+  } else {
+    const presets = ["1.5", "2", "2.5", "3"];
+    const strV = String(v);
+    if (presets.includes(strV)) {
+      if (customOpt) customOpt.style.display = "none";
+      tpPresetSel.value = strV;
+    } else {
+      if (customOpt) {
+        customOpt.style.display = "";
+        customOpt.textContent = `🎯 Fixed TP: ${v}R + Trail SL`;
+      }
+      tpPresetSel.value = "custom";
+    }
+  }
+}
+syncTpPresetSelect();
+
+tpPresetSel?.addEventListener("change", () => {
+  const val = tpPresetSel.value;
+  if (val === "custom") return;
+  if (val === "trail") {
+    config.stTpMode = "trail";
+    config.stTpR = 0;
+  } else if (val === "liq" || val === "climax") {
+    config.stTpMode = val;
+  } else {
+    config.stTpMode = "fixed_r";
+    config.stTpR = Math.max(0, parseFloat(val) || 2.0);
+  }
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+  syncTpPresetSelect();
+  recomputeAndRender(lastData, null);
+});
 
 modeSel.addEventListener("change", () => {
   config.strategyMode = modeSel.value;
@@ -1195,11 +1557,27 @@ modeSel.addEventListener("change", () => {
 tfSel.addEventListener("change", () => {
   config.tf = tfSel.value;
   config.htfTf = config.tf === "5m" ? "15m" : config.tf === "15m" ? "1h" : "4h";
-  // Auto-select optimal filter per timeframe
-  if (config.tf === "1h" || config.tf === "4h") {
-    config.useEma200 = true; config.useHtfSt = false; filterSel.value = "ema200";
+  // Auto-select verified multi-month optimal setup per timeframe
+  if (config.tf === "5m") {
+    config.strategyMode = "both";
+    config.useEma200 = true;
+    config.useHtfSt = true;
+    config.useVolConfirm = true;
+    config.useSessionFilter = true;
+    config.stTpMode = "liq";
+    config.liqTpR = 2.5;
+    config.useStreakGuard = true;
+    modeSel.value = "both";
+    filterSel.value = "both";
+    syncTpPresetSelect();
+  } else if (config.tf === "15m") {
+    config.useEma200 = true;
+    config.useHtfSt = true;
+    filterSel.value = "both";
   } else {
-    config.useEma200 = false; config.useHtfSt = true; filterSel.value = "htf";
+    config.useEma200 = true;
+    config.useHtfSt = false;
+    filterSel.value = "ema200";
   }
   localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
   startFeed();
@@ -1218,7 +1596,10 @@ refreshSel.addEventListener("change", () => {
   localStorage.setItem("stv2_refresh_sec", String(refreshSec));
   if (feed) feed.setRefreshSec(refreshSec);
 });
-document.getElementById("btnRefreshNow").addEventListener("click", () => { if (feed) feed.refreshNow(); });
+document.getElementById("btnRefreshNow").addEventListener("click", () => {
+  if (historyRangeMode !== "live") startFeed();
+  else if (feed) feed.refreshNow();
+});
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && feed) feed.refreshNow(); });
 window.addEventListener("online", () => { if (feed) feed.refreshNow(); });
 
@@ -1406,6 +1787,10 @@ document.getElementById("btnSettings").addEventListener("click", () => {
   cfgSizingModeEl.value = config.sizingMode || "risk";
   document.getElementById("cfg_positionSizeUsd").value = config.positionSizeUsd;
   document.getElementById("cfg_maxLossUsd").value = config.maxLossUsd;
+  const curMode = config.stTpMode || (Number(config.stTpR) > 0 ? "fixed_r" : "trail");
+  document.getElementById("cfg_stTpMode").value = curMode;
+  document.getElementById("cfg_stTpR").value = config.stTpR || 2.0;
+  document.getElementById("cfg_liqTpMinR").value = config.liqTpMinR ?? 1.25;
   document.getElementById("cfg_beTriggerR").value = config.beTriggerR;
   document.getElementById("cfg_beLockR").value = config.beLockR;
   document.getElementById("cfg_useEma200").checked = Boolean(config.useEma200);
@@ -1417,6 +1802,8 @@ document.getElementById("btnSettings").addEventListener("click", () => {
   document.getElementById("cfg_sessionEndUtc").value = config.sessionEndUtc ?? 24;
   document.getElementById("cfg_useAdxFilter").checked = Boolean(config.useAdxFilter);
   document.getElementById("cfg_adxMin").value = config.adxMin ?? 20;
+  const sgEl = document.getElementById("cfg_useStreakGuard");
+  if (sgEl) sgEl.checked = config.useStreakGuard !== false;
   document.getElementById("cfg_useBe").checked = Boolean(config.useBe);
   document.getElementById("cfg_useXmSpreadGuard").checked = config.useXmSpreadGuard !== false;
   document.getElementById("cfg_maxSpreadPctOfSl").value = config.maxSpreadPctOfSl ?? 20;
@@ -1537,6 +1924,12 @@ document.getElementById("btnSaveSettings").addEventListener("click", () => {
   config.sizingMode = cfgSizingModeEl.value || "risk";
   config.positionSizeUsd = parseFloat(document.getElementById("cfg_positionSizeUsd").value) || 200;
   config.maxLossUsd = parseFloat(document.getElementById("cfg_maxLossUsd").value) || 6.0;
+  const selTpMode = document.getElementById("cfg_stTpMode").value || "trail";
+  const rawStTpR = parseFloat(document.getElementById("cfg_stTpR").value);
+  const rawLiqMinR = parseFloat(document.getElementById("cfg_liqTpMinR").value);
+  config.stTpMode = selTpMode;
+  config.stTpR = selTpMode === "trail" ? 0 : (Number.isFinite(rawStTpR) && rawStTpR > 0 ? rawStTpR : 2.0);
+  config.liqTpMinR = Number.isFinite(rawLiqMinR) && rawLiqMinR >= 0.8 ? rawLiqMinR : 1.25;
   config.beTriggerR = parseFloat(document.getElementById("cfg_beTriggerR").value) || 1.0;
   config.beLockR = parseFloat(document.getElementById("cfg_beLockR").value) || 0.15;
   config.useEma200 = document.getElementById("cfg_useEma200").checked;
@@ -1550,6 +1943,8 @@ document.getElementById("btnSaveSettings").addEventListener("click", () => {
   config.sessionEndUtc = Number.isFinite(eUtc) ? Math.max(1, Math.min(24, eUtc)) : 24;
   config.useAdxFilter = document.getElementById("cfg_useAdxFilter").checked;
   config.adxMin = parseInt(document.getElementById("cfg_adxMin").value, 10) || 20;
+  const sgSaveEl = document.getElementById("cfg_useStreakGuard");
+  if (sgSaveEl) config.useStreakGuard = sgSaveEl.checked;
   config.useBe = document.getElementById("cfg_useBe").checked;
   config.useXmSpreadGuard = document.getElementById("cfg_useXmSpreadGuard").checked;
   config.maxSpreadPctOfSl = parseFloat(document.getElementById("cfg_maxSpreadPctOfSl").value) || 20;
@@ -1619,6 +2014,7 @@ document.getElementById("btnSaveSettings").addEventListener("click", () => {
     body: JSON.stringify(tgConfig),
   }).catch(() => {});
   filterSel.value = config.useEma200 && config.useHtfSt ? "both" : config.useHtfSt ? "htf" : config.useEma200 ? "ema200" : "pure";
+  syncTpPresetSelect();
   localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
   modal.classList.remove("open");
   recomputeAndRender(lastData, null);
@@ -1630,6 +2026,7 @@ document.getElementById("btnResetSettings").addEventListener("click", () => {
   tfSel.value = config.tf;
   modeSel.value = config.strategyMode;
   filterSel.value = "ema200";
+  syncTpPresetSelect();
   modal.classList.remove("open");
   startFeed();
 });
